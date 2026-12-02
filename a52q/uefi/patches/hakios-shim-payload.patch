@@ -1,0 +1,158 @@
+diff --git a/BootShim/BootShim.S b/BootShim/BootShim.S
+index 4d20855..ec464c5 100644
+--- a/BootShim/BootShim.S
++++ b/BootShim/BootShim.S
+@@ -28,6 +28,25 @@ _CopyLoop:
+   stp   x2, x3, [x5], #16
+   subs  x6, x6, #16
+   b.ne  _CopyLoop
++
++  /* HakiOS: an "XNUP" payload right after the UEFI image goes to PAYLOAD_BASE (0xF0000000, 64 MB),
++     where loader.efi is found. Length = header (8) + size, rounded up to 16 (mkpayload.py). */
++  mov   w3, #0x4e58
++  movk  w3, #0x5055, lsl #16
++  ldr   w2, [x4]
++  cmp   w2, w3
++  b.ne  _NoPayload
++  ldr   w6, [x4, #4]
++  add   x6, x6, #0x17
++  and   x6, x6, #0xfffffffffffffff0
++  mov   x5, #0xf0000000
++_PayloadCopy:
++  ldp   x2, x3, [x4], #16
++  stp   x2, x3, [x5], #16
++  subs  x6, x6, #16
++  b.ne  _PayloadCopy
++
++_NoPayload:
+   ldr   x5, =FD_BASE
+ 
+ _Entry:
+diff --git a/Platforms/Samsung/a52qPkg/Library/MemoryMapLib/MemoryMapLib.c b/Platforms/Samsung/a52qPkg/Library/MemoryMapLib/MemoryMapLib.c
+index 85171b8..a6d9172 100644
+--- a/Platforms/Samsung/a52qPkg/Library/MemoryMapLib/MemoryMapLib.c
++++ b/Platforms/Samsung/a52qPkg/Library/MemoryMapLib/MemoryMapLib.c
+@@ -35,6 +35,7 @@ gMemoryDescriptor[] = {
+   {"Log Buffer",         0x9FFF7000, 0x00008000, AddMem, SYS_MEM, SYS_MEM_CAP, RtData, WRITE_BACK_XN},
+   {"Info Blk",           0x9FFFF000, 0x00001000, AddMem, SYS_MEM, SYS_MEM_CAP, RtData, WRITE_BACK_XN},
+   {"DBI Dump",           0xA2000000, 0x00D70000, NoHob,  MMAP_IO, INITIALIZED, Conv,   UNCACHED_UNBUFFERED_XN},
++  {"XNU Payload",        0xF0000000, 0x04000000, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv, WRITE_BACK_XN},
+   {"DXE Heap",           0xA2D70000, 0x04800000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
+ 
+   // Other Regions
+diff --git a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c
+index fdf407b..ef2700b 100644
+--- a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c
++++ b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManager.c
+@@ -224,6 +224,11 @@ PlatformBootManagerUnableToBoot ()
+   CpuDeadLoop ();
+ }
+ 
++EFI_STATUS
++StartHakiosLoader (
++  VOID
++  );
++
+ VOID
+ EFIAPI
+ PlatformBootManagerBdsEntry ()
+@@ -237,6 +242,9 @@ PlatformBootManagerBdsEntry ()
+   // Update ACPI Tables
+   UpdateAcpiTables ();
+ 
++  // HakiOS: a payload with loader.efi starts it; without one, or if it returns, the boot menu follows
++  StartHakiosLoader ();
++
+   // Execute Secondary BDS Entry
+   DeviceBootManagerBdsEntry ();
+ }
+diff --git a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManagerLib.inf b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManagerLib.inf
+index 2310dc6..2a1d76e 100644
+--- a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManagerLib.inf
++++ b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/BootManagerLib.inf
+@@ -15,6 +15,7 @@
+ [Sources]
+   BootManager.c
+   KeyCallback.c
++  HakiosPayload.c
+ 
+ [Packages]
+   MdePkg/MdePkg.dec
+diff --git a/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/HakiosPayload.c b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/HakiosPayload.c
+new file mode 100644
+index 0000000..967a4b8
+--- /dev/null
++++ b/Silicon/Silicium/SiliciumPkg/Library/BootManagerLib/HakiosPayload.c
+@@ -0,0 +1,72 @@
++/** @file
++  HakiOS: start the loader from the "XNUP" payload the boot shim places at PAYLOAD_BASE.
++
++  The payload is the container of arch/arm64/boot/mkpayload.py: a header (magic "XNUP", size), then
++  entries of 16-byte name, 4-byte size, 4 reserved bytes and data padded to 16 bytes. The entry named
++  "loader.efi" is loaded from memory and started. If there is no payload, or it does not start,
++  this returns and the normal boot manager carries on.
++**/
++
++#include <Uefi.h>
++#include <Library/BaseLib.h>
++#include <Library/DebugLib.h>
++#include <Library/UefiBootServicesTableLib.h>
++
++#define HAKIOS_PAYLOAD_BASE   0xF0000000ULL
++#define HAKIOS_PAYLOAD_MAX    0x04000000UL
++#define HAKIOS_XNUP_MAGIC     0x50554E58UL
++#define HAKIOS_ENTRY_HEADER   24
++
++EFI_STATUS
++StartHakiosLoader (
++  VOID
++  )
++{
++  EFI_STATUS  Status;
++  UINT8       *Cursor;
++  UINT8       *End;
++  UINT32      Total;
++  EFI_HANDLE  Image;
++
++  if (*(volatile UINT32 *)(UINTN)HAKIOS_PAYLOAD_BASE != HAKIOS_XNUP_MAGIC) {
++    return EFI_NOT_FOUND;
++  }
++
++  Total = *(volatile UINT32 *)(UINTN)(HAKIOS_PAYLOAD_BASE + 4);
++  if (Total > HAKIOS_PAYLOAD_MAX - 8) {
++    DEBUG ((DEBUG_ERROR, "HakiOS payload: size 0x%x is larger than its reservation\n", Total));
++    return EFI_BAD_BUFFER_SIZE;
++  }
++
++  Cursor = (UINT8 *)(UINTN)(HAKIOS_PAYLOAD_BASE + 8);
++  End    = Cursor + Total;
++
++  while (Cursor + HAKIOS_ENTRY_HEADER <= End && Cursor[0] != '\0') {
++    UINT32  Size;
++    UINT8   *Data;
++
++    Size = *(UINT32 *)(Cursor + 16);
++    Data = Cursor + HAKIOS_ENTRY_HEADER;
++    if (Data + Size > End) {
++      DEBUG ((DEBUG_ERROR, "HakiOS payload: an entry runs past the payload\n"));
++      return EFI_COMPROMISED_DATA;
++    }
++
++    if (AsciiStrnCmp ((CHAR8 *)Cursor, "loader.efi", 16) == 0) {
++      DEBUG ((DEBUG_INFO, "HakiOS payload: starting loader.efi (%u bytes)\n", Size));
++      Status = gBS->LoadImage (FALSE, gImageHandle, NULL, Data, Size, &Image);
++      if (EFI_ERROR (Status)) {
++        DEBUG ((DEBUG_ERROR, "HakiOS payload: LoadImage failed: %r\n", Status));
++        return Status;
++      }
++
++      Status = gBS->StartImage (Image, NULL, NULL);
++      DEBUG ((DEBUG_INFO, "HakiOS payload: loader.efi returned %r\n", Status));
++      return Status;
++    }
++
++    Cursor = Data + ((Size + 15) & ~15UL);
++  }
++
++  return EFI_NOT_FOUND;
++}

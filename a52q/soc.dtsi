@@ -1,0 +1,50 @@
+/dts-v1/;
+
+// sm7125 (Snapdragon 720G, platform "atoll"). Started by tools/boards.py new.
+// What every board with this SoC shares: where its blocks are (Documentation/porting.md).
+//
+// Source: the phone's own boot.img, its base device tree (qcom,atoll-ab-idp), decompiled with dtc.
+// Each address below is read from its node's reg in that tree. Blocks marked TO FILL IN are not in the tree.
+/ {
+	name = "sm7125";
+	description = "Qualcomm SM7125 (Snapdragon 720G, atoll)";
+
+	clocks {
+		gcc = <0x00100000>;             // clock-controller@100000 (qcom,gcc): reg 0x100000
+		// gcc-disp-ahb-cbcr = <0x...>; // TO FILL IN: gcc_disp_ahb_clk: its .halt_reg (Linux gcc-*.c)
+		dispcc = <0x0af00000>;          // clock-controller@af00000 (qcom,dispcc): reg 0xaf00000
+		// dispcc-mdss-gdscr = <0x...>; // TO FILL IN: the display block's power switch: its .gdscr (Linux dispcc-*.c)
+		// dispcc-mdss-ahb-cbcr = <0x...>; // TO FILL IN: disp_cc_mdss_ahb_clk (Linux dispcc-*.c)
+	};
+
+	display {
+		dsi0 = <0x0ae94000>;            // dsi_ctrl0@ae94000: reg 0xae94000
+	};
+
+	pins {
+		tlmm = <0x03400000>;            // pinctrl@3400000 (the TLMM, tlmm: in the tree): reg 0x3400000
+	};
+
+	spmi {
+		core = <0x0c440000>;            // qcom,spmi@c440000: reg "core" 0xc440000
+		cnfg = <0x0c40a000>;            // reg "cnfg" 0xc40a000
+		observer = <0x0e600000>;        // reg "obsrvr" 0xe600000
+		ee = <0>;                       // qcom,ee; optional, 0 if left out
+		channels = <0x0c600000>;        // reg "chnls" 0xc600000
+	};
+
+	thermal {
+		tsens = <0x0c263000 0x0c265000>; // tsens@c222000: reg "tsens_tm_physical" 0xc263000 and the second TSENS
+	};
+
+	platform {
+		io-base = <0x00400000>;         // one window over the SoC's peripherals (Snapdragon 7-series value; the a52q
+		io-size = <0x3fc00000>;         // map's peripheral blocks, GCC at 0x100000 and PCIe at 0x40000000, sit in it
+		gic-dist = <0x17a00000>;        // arm,gic-v3: reg 0x17a00000
+		gic-redist = <0x17a60000>;      // ... its second entry, 0x17a60000
+		ufs = <0x01d84000>;             // ufshc@1d84000: reg "ufs_mem" 0x1d84000
+		psci = "smc";
+		cores = <8>;
+		core-shift = <8>;
+	};
+};

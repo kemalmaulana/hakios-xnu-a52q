@@ -1,0 +1,67 @@
+/dts-v1/;
+
+// Samsung Galaxy A52 (SM-A525F). Started by tools/boards.py new from the phone's boot.img base tree plus its dtbo entry 5 (dtbo_idx=5).
+// Every value here is to be checked against the device before it is relied on (Documentation/porting.md).
+/ {
+	name = "a52q";                      // what the loader puts in /chosen/darwin-board
+	description = "Samsung Galaxy A52 (SM-A525F)";
+	soc = "sm7125";
+
+	// Nothing yet: a feature is listed once its driver has been seen to work on this board
+	// (Documentation/porting.md goes through them in the order to try).
+	features = "haptic-coindc";
+
+	// The panel: ss_dsi_panel_S6E3FC3_AMS646YD04_FHD ("ss_dsi_panel_S6E3FC3_AMS646YD04_FHD")
+	backlight {
+		type = "soft";                  // software darkening for now: DCS needs three clock offsets from Linux's drivers
+		// DCS values from the tree, for later: panel-mode = "command"; min = <1>; max = <486>; bytes = <2>; byte-order = "lsb-first";
+	};
+
+	// The loader's view of the phone (arch/arm64/boot/README.md). fb-base is the framebuffer the UEFI draws in:
+	// the start of "Display Reserved" in the a52q memory map (Mu-Silicium a52qPkg); the loader prints the real
+	// address at start ("display W x H at ..."), check it there.
+	loader {
+		fb-base = <0x9C000000>;
+		log-other-cpu;
+		no-haven-watchdog;           // the phone's hypervisor has no Haven virtual watchdog: only its own watchdog (qcom,wdt)
+	};
+
+	// Where the UEFI runs: the FD of the Mu-Silicium build (uefi/README.md). Size is the built SILICIUM_UEFI.fd.
+	uefi {
+		fd-base = <0x9FD00000>;      // FD_BASE of the a52q platform's memory map (MemoryMapLib: "UEFI FD")
+		fd-size = <0x200000>;        // SILICIUM_UEFI.fd: 2097152 bytes
+		header-version = <1>;        // the boot image layout of upstream Mu-Silicium's a52q (Resources/Configs/a52q.toml):
+		page-size = <2048>;          // header v1, a 2048-byte page, the DTB appended to the kernel
+		load-base = <0x10000000>;    // the mkbootimg defaults that upstream uses for this phone
+	};
+
+	// The coin motor's enable pin: GPIO 57 (the "motor-en" of the phone's msm_vibrator: <0x91 0x39 0x00>,
+	// the TLMM's phandle, pin 57, no flags), the motor is high-on.
+	vibrator {
+		en = <57>;
+	};
+
+	// The keys on the PMICs, for the feature "buttons-pmic": SPMI slave << 8 | the high byte of the
+	// peripheral's registers.
+	buttons {
+		pon = <0x408>;
+		pon-name = "the PM6150L's power-on block";
+		volume-up = <0x4c7>;
+		volume-up-name = "GPIO8 of the PM6150L";
+	};
+
+	// The PMIC's real-time clock, read once at boot (rtc=0 leaves it alone): SPMI slave << 8 | the high byte
+	// of its RTC_RW block's registers.
+	rtc {
+		peripheral = <0x060>;
+		name = "the PM6150's RTC";
+	};
+
+	// The audio DSP, for the feature "adsp": its reserved memory is from the tree; the directory with
+	// this phone's adsp.mdt and its parts is yours to name (arch/arm64/boot/dts/_template/board.dts).
+	// adsp {
+		// firmware = "fw-audio-a52probe";
+		// memory = <0x93c00000>;
+		// memory-size = <0x03e00000>;
+	// };
+};
