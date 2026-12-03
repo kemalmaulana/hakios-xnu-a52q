@@ -1,22 +1,27 @@
 /*
- * USB stage 3c-2 (spec 041, sections 1 to 6): the DWC3 device layer.
+ * USB stage 3c-2 (spec 041, sections 1 to 6) and stage 4c (spec 042, sections 1, 2 and the data-path parts of 6 and 7):
+ * the DWC3 device layer.
  *
  * From the state stage 3b leaves (core halted, the kernel's event buffer installed) it prepares endpoint 0 and the
  * physical endpoints 0 and 1 (usbnet_dwc3_prepare), connects (usbnet_dwc3_connect), decodes the events of the event
- * buffer and answers the setup requests through usbnet_setup_reply() (usbnet_dwc3_poll), and halts the core again for
- * the hand-back (usbnet_dwc3_quiesce).
+ * buffer and answers the setup requests through usbnet_setup_reply() (usbnet_dwc3_poll), runs the data path on the
+ * physical endpoints 2, 3 and 7 with one-shot TRBs once SET_INTERFACE 1 alt 1 selects it (stage 4c), and halts the core
+ * again for the hand-back (usbnet_dwc3_quiesce).
  *
  * Registers written: DCFG (DEVADDR bits only), DCTL (RUN_STOP only), DEVTEN, DALEPENA, GEVNTCOUNT (acknowledgement),
- * and the endpoint command registers of physical endpoints 0, 1, 2, 3 and 7. Nothing else. The TRBs live in the control
- * page. Every register write is said before it is made.
+ * and the endpoint command registers of physical endpoints 0, 1, 2, 3 and 7. Nothing else. The TRBs and the data buffers
+ * live in the control page. Every register write is said before it is made, except the endpoint commands of the data
+ * endpoints after their first one (spec 042 s2.4: ep_cmd_q).
  *
- * Readings chosen where spec 041 was open are marked "reading:" next to the code.
+ * Readings chosen where the specs were open are marked "reading:" next to the code.
  */
 #include <kern/clock.h>
+#include <kern/locks.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <sys/board/net.h>
 
 #include "cache.h"
 #include "kernel.h"
@@ -35,16 +40,23 @@
 #define TRB_BYTES               16u     /* s1: a TRB is 16 bytes, 16-byte aligned */
 #define TRB_EP0_OUT_OFF         0x000u  /* s1: TRB of ep0 OUT (physical 0): SETUP, OUT data, OUT status */
 #define TRB_EP0_IN_OFF          0x010u  /* s1: TRB of ep0 IN (physical 1): IN data, IN status */
-#define TRB_STAGE4_OFF          0x020u  /* s1: six TRBs reserved for stage 4 (not used in 3c) */
-#define TRB_STAGE4_BYTES        0x60u   /* s1: the reserved TRBs */
+#define TRB_BULK_OUT_OFF        0x020u  /* s1 (stage 4): TRB of bulk OUT (physical 2), RX */
+#define TRB_BULK_IN_OFF         0x030u  /* s1 (stage 4): TRB of bulk IN (physical 3), TX */
+#define TRB_NOTIFY_OFF          0x040u  /* s1 (stage 4): TRB of interrupt IN (physical 7), notifications */
 #define SETUP_BUF_OFF           0x100u  /* s1: setup packet buffer, written by the core */
 #define SETUP_LEN               8u      /* s1: the setup packet is 8 bytes */
 #define SETUP_BUF_BYTES         64u     /* s1: the setup packet buffer */
 #define EP0_IN_BUF_OFF          0x200u  /* s1: ep0 IN data buffer (descriptor replies) */
 #define EP0_BUF_BYTES           512u    /* s1: the ep0 IN and OUT buffers */
 #define EP0_OUT_BUF_OFF         0x400u  /* s1: ep0 OUT data buffer */
-#define STAGE4_BUF_OFF          0x1000u /* s1: reserved for stage 4 (not used in 3c) */
-#define STAGE4_BUF_BYTES        0x3000u /* s1: 12 KB, reserved for stage 4 */
+#define RX_BUF_OFF              0x1000u /* s1 (stage 4): RX buffer, one; copied out before the re-arm */
+#define RX_BUF_BYTES            2048u   /* s1 (stage 4): 2048, a multiple of 512 as an OUT TRB must be [V: gadget.c] */
+#define TX_SLOT_OFF             0x1800u /* s1 (stage 4): TX slots 0-3 at 0x1800 + 0x800 n */
+#define TX_SLOT_BYTES           2048u   /* s1 (stage 4): one TX slot */
+#define TX_SLOTS                4u      /* s1 (stage 4): the queue depth; slot n is at TX_SLOT_AT(n) */
+#define TX_SLOT_AT(s)           (TX_SLOT_OFF + (s) * TX_SLOT_BYTES)
+#define NOTIFY_BUF_OFF          0x3800u /* s1 (stage 4): notification buffer, 8 bytes (NETWORK_CONNECTION) or 16 (SPEED_CHANGE) */
+#define NOTIFY_BUF_BYTES        16u     /* s1 (stage 4): the buffer */
 #define EVT_BUF_BYTES           4096u   /* s1, s4: the event buffer (GEVNTSIZ 0x1000) */
 #define OUT_DATA_BYTES          64u     /* s3, s6: an OUT data stage is always 64 bytes (a multiple of max packet) */
 
@@ -149,6 +161,10 @@
 #define TRB_SIZE_MASK           0xffffffu   /* s3: size, bits 23:0 (after completion: the remaining count) */
 #define TRB_STS_SHIFT           28u         /* s3: TRBSTS, bits 31:28 */
 #define TRBSTS_SETUP_PENDING    2u          /* s3: TRBSTS 2: a new SETUP came */
+#define TRB_WORD_SIZE_OFF       8u          /* s1: the size word of a TRB (bytes 8 to 11) */
+#define TRB_WORD_CTRL_OFF       12u         /* s1: the control word of a TRB (bytes 12 to 15) */
+/* the one-shot control word of every stage 4 data TRB (s2): TRBCTL_NORMAL | HWO | LST | ISP_IMI | IOC = 0xc13 [V: Bergamota 0073, 0075] */
+#define TRB_CTRL_ONESHOT        ((TRBCTL_NORMAL << TRB_TRBCTL_SHIFT) | TRB_HWO | TRB_LST | TRB_ISP_IMI | TRB_IOC)
 
 /* XferNotReady status bits (s3, s4): the low two bits are the kind, bit 3 is "transfer active" */
 #define NR_KIND_MASK            0x3u        /* s3 e: the kind, bits 1:0 of the status */
@@ -164,6 +180,7 @@
 #define EVT_TYPE_MASK           0xfu        /* s4: bits 9:6 */
 #define EVT_STATUS_SHIFT        12u         /* s4: status, bits 15:12 */
 #define EVT_STATUS_MASK         0xfu        /* s4: bits 15:12 */
+#define EVT_STS_BUSERR          0x1u        /* s4 (stage 4, s2.1): status bit 0, BUSERR [V: core.h DEPEVT_STATUS_BUSERR] */
 #define EVT_EP_XFER_COMPLETE    1u          /* s4: XferComplete */
 #define EVT_EP_XFER_IN_PROGRESS 2u          /* s4: XferInProgress */
 #define EVT_EP_XFER_NOT_READY   3u          /* s4: XferNotReady */
@@ -225,6 +242,38 @@
 #define EP_MODIFY_HS_P0         0x80000200u /* s4 connect done: MODIFY (ACTION 2), 64 bytes, control */
 #define CONFIG_VALUE            1u          /* s6: SET_CONFIGURATION 1 */
 
+/* ---- stage 4 constants (spec 042 sections 2 to 2.4) ---- */
+#define ZLP_MULTIPLE            512u        /* s2.2: a TX frame whose length is a multiple of this gets one pad byte (512 and 1024 are the cases) */
+#define ETH_HDR_BYTES           14u         /* s2.1: the shortest frame is its Ethernet header */
+#define BAD_LOG_MAX             8u          /* s2.4: the first 8 bad frames, bad events and data-endpoint events are logged */
+#define RAW_DATA_LOG_MAX        8u          /* s2.4: the first 8 raw events of physical 2, 3 and 7 are logged */
+#define NOTIFY_NONE             0u          /* s2.3: nothing to send */
+#define NOTIFY_CONNECTED        1u          /* s2.3: NETWORK_CONNECTION, 8 bytes */
+#define NOTIFY_SPEED            2u          /* s2.3: SPEED_CHANGE, 16 bytes (optional) */
+#define NOTIFY_CONNECTED_LEN    8u          /* s2.3: NETWORK_CONNECTION is 8 bytes */
+#define NOTIFY_SPEED_LEN        16u         /* s2.3: SPEED_CHANGE is 16 bytes: one packet of the endpoint, no ZLP [V: f_ecm.c] */
+#define NOTIFY_SPEED_ENABLED    0           /* s2.3: usbnet_speed, off by default: Bergamota never sent it [V: 0075, 0081] */
+/* the notification bytes (s2.3): NETWORK_CONNECTION: bmRequestType A1, bNotificationCode 00, wValue 1 (connected),
+ * wIndex 0 (the communications interface, not 1), wLength 0 [V: f_ecm.c `ecm_do_notify`; Bergamota 0075 `ud_notify_connected`] */
+static const uint8_t notify_connected[NOTIFY_CONNECTED_LEN] = { 0xa1, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00 };
+/* SPEED_CHANGE (s2.3): A1, 2A, wValue 0, wIndex 0, wLength 8, then DLBitRate and ULBitRate, each 425984000 (13 x 512 x 8 x
+ * 1000 x 8, Linux's high-speed figure) little-endian as 00 00 64 19 [V: f_ecm.c, u_ether.h `gether_bitrate`] */
+static const uint8_t notify_speed[NOTIFY_SPEED_LEN] = {
+	0xa1, 0x2a, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00,
+	0x00, 0x00, 0x64, 0x19,
+	0x00, 0x00, 0x64, 0x19,
+};
+/* the counters of the data path (s2.4), indices of data_cnt[] */
+#define C_RX_FRAMES             0u
+#define C_RX_BYTES              1u
+#define C_TX_FRAMES             2u
+#define C_TX_BYTES              3u
+#define C_TX_FULL               4u          /* a frame dropped because the 4 slots were full (the drop counted by net.c as well) */
+#define C_RX_BAD                5u
+#define C_TX_BAD                6u
+#define C_BAD_EVENTS            7u
+#define C_COUNT                 8u
+
 /* ---- state ---- */
 static struct usbnet_hw cur;                /* the addresses from usbnet.c (copied by prepare) */
 static struct usbnet_devstate dev;          /* the device state the request handler sees (s6) */
@@ -243,6 +292,27 @@ static uint32_t addr;                       /* the device address (SET_ADDRESS) 
 static uint32_t speed;                      /* the speed of the connection (DSTS, at connect done) */
 static bool speed_known;
 static uint32_t n_resets, n_setups, n_stalls;
+
+/* stage 4 state (spec 042 s2.2 to s2.4). The usbnet thread owns all of it except the queue fields marked "lock": those
+ * are also read and written by usbnet_dwc3_transmit(), the link's transmit, which runs on net.c's thread. */
+static LCK_GRP_DECLARE(usbnet_lock_group, "hakios-usbnet");
+static LCK_MTX_DECLARE(tx_lock, &usbnet_lock_group);  /* the queue and data_up; never held across a DEPCMD or hakios_net_input_unit() */
+static bool data_up;                        /* lock: the link is up (alt 1 selected, no stop since) */
+static uint32_t tx_head;                    /* lock: the head of the queue (slot number) */
+static uint32_t tx_count;                   /* lock: frames queued, 0 to TX_SLOTS */
+static uint32_t tx_len[TX_SLOTS];           /* lock: the length of each queued frame, the pad byte included */
+static bool tx_busy;                        /* lock: the frame at tx_head is in flight on physical 3 */
+static uint32_t queued_at_stop;             /* usbnet thread: the frames a data_stop() dropped (logged by data_end) */
+static bool data_wanted;                    /* usbnet thread: usbnet_step 2 (set_data(1)): the data path may come up */
+static bool data_was_up;                    /* usbnet thread: the link was up at data_stop (for data_end's log) */
+static bool releasing;                      /* usbnet thread: quiesce has started; nothing new is armed */
+static bool q_seen[8];                      /* ep_cmd_q: the first command on physical n is logged in full (s2.4) */
+static uint32_t raw_data_logged;            /* raw events of physical 2, 3 and 7 logged so far */
+static uint32_t bad_rx_logged, bad_tx_logged, bad_ev_logged;
+static uint32_t notify_next;                /* NOTIFY_* to send at the next start */
+static uint32_t notify_inflight;            /* NOTIFY_* in flight on physical 7 */
+static uint32_t data_cnt[C_COUNT];          /* lock: the counters (C_TX_FULL is written under the lock by transmit) */
+static uint32_t data_cnt_printed[C_COUNT]; /* usbnet thread: the counters at the last stats line */
 
 /* the data endpoints of section 6, in the order they are configured */
 struct data_ep {
@@ -341,14 +411,22 @@ reg_step(const char *name, uint32_t off, uint32_t val)
 	wr(cur.dwc3 + off, val);
 }
 
+/* the command line of an endpoint command: physical endpoint, name, the parameters and the command word */
+static void
+cmd_say(unsigned n, uint32_t cmd, uint32_t p0, uint32_t p1, uint32_t p2)
+{
+	tell("usbnet: EP%u %s par0 %#x par1 %#x par2 %#x cmd %#x\n", n, cmd_name(cmd), p0, p1, p2, cmd);
+}
+
 /*
- * One endpoint command (s2): one log line, then PAR0, PAR1, PAR2 and DEPCMD = cmd | CMDACT, then CMDACT is polled
- * every 10 us for at most 20 ms. The result is returned: 0 or the status (1 to 15) on completion, -1 on a timeout.
- * An ENDTRANSFER without CMDIOC is not polled: 1 ms, then DEPCMD is logged. The resource index of the completed
- * command is left in last_rsc. Every write is covered by the line before them.
+ * One endpoint command (s2): PAR0, PAR1, PAR2 and DEPCMD = cmd | CMDACT, then CMDACT is polled every 10 us for at most
+ * 20 ms. The result is returned: 0 or the status (1 to 15) on completion, -1 on a timeout. An ENDTRANSFER without CMDIOC
+ * is not polled: 1 ms, then DEPCMD is logged. The resource index of the completed command is left in last_rsc.
+ * quiet (stage 4, s2.4): the command line and the result are not logged; a non-zero status and a timeout are logged
+ * with the command line, after the fact. Every write that is not quiet is covered by the line before it.
  */
 static int
-ep_cmd(unsigned n, uint32_t cmd, uint32_t p0, uint32_t p1, uint32_t p2)
+ep_run(unsigned n, uint32_t cmd, uint32_t p0, uint32_t p1, uint32_t p2, bool quiet)
 {
 	uint32_t base = R_DEPCMD_BASE + DEPCMD_STRIDE * n;
 	uint32_t val = 0;
@@ -356,7 +434,9 @@ ep_cmd(unsigned n, uint32_t cmd, uint32_t p0, uint32_t p1, uint32_t p2)
 	unsigned polls = 0;
 	bool polled = !((cmd & DEPCMD_CODE_MASK) == DEPCMD_ENDTRANSFER && (cmd & DEPCMD_CMDIOC) == 0);
 
-	tell("usbnet: EP%u %s par0 %#x par1 %#x par2 %#x cmd %#x\n", n, cmd_name(cmd), p0, p1, p2, cmd);
+	if (!quiet) {
+		cmd_say(n, cmd, p0, p1, p2);
+	}
 	wr(cur.dwc3 + base + DEPCMD_OFF_PAR0, p0);
 	wr(cur.dwc3 + base + DEPCMD_OFF_PAR1, p1);
 	wr(cur.dwc3 + base + DEPCMD_OFF_PAR2, p2);
@@ -364,8 +444,10 @@ ep_cmd(unsigned n, uint32_t cmd, uint32_t p0, uint32_t p1, uint32_t p2)
 
 	if (!polled) {
 		delay_for_interval(DEPCMD_NOPOLL_MS, NSEC_PER_MSEC);
-		tell("usbnet:   -> not polled (ENDTRANSFER without IOC), DEPCMD %#x after 1 ms\n",
-		    rd(cur.dwc3 + base + DEPCMD_OFF_CMD));
+		if (!quiet) {
+			tell("usbnet:   -> not polled (ENDTRANSFER without IOC), DEPCMD %#x after 1 ms\n",
+			    rd(cur.dwc3 + base + DEPCMD_OFF_CMD));
+		}
 		return 0;
 	}
 	for (;;) {
@@ -374,6 +456,9 @@ ep_cmd(unsigned n, uint32_t cmd, uint32_t p0, uint32_t p1, uint32_t p2)
 			break;
 		}
 		if (polls == DEPCMD_POLL_MAX) {
+			if (quiet) {
+				cmd_say(n, cmd, p0, p1, p2);
+			}
 			tell("usbnet:   -> TIMEOUT after %u us, DEPCMD %#x still active; PAR0 %#x PAR1 %#x PAR2 %#x; DSTS %#x DCTL %#x GEVNTCOUNT %#x\n",
 			    polls * DEPCMD_POLL_US, val, rd(cur.dwc3 + base + DEPCMD_OFF_PAR0),
 			    rd(cur.dwc3 + base + DEPCMD_OFF_PAR1), rd(cur.dwc3 + base + DEPCMD_OFF_PAR2),
@@ -385,9 +470,34 @@ ep_cmd(unsigned n, uint32_t cmd, uint32_t p0, uint32_t p1, uint32_t p2)
 	}
 	last_rsc = (val >> DEPCMD_RSC_SHIFT) & DEPCMD_RSC_MASK;
 	status = (val >> DEPCMD_STATUS_SHIFT) & DEPCMD_STATUS_MASK;
-	/* reading: the time is the poll count times 10 us, a lower bound (the reads and the delays take longer) */
-	tell("usbnet:   -> status %u after %u us, DEPCMD %#x (resource %u)\n", status, polls * DEPCMD_POLL_US, val, last_rsc);
+	if (!quiet || status != 0) {
+		if (quiet) {
+			cmd_say(n, cmd, p0, p1, p2);
+		}
+		/* reading: the time is the poll count times 10 us, a lower bound (the reads and the delays take longer) */
+		tell("usbnet:   -> status %u after %u us, DEPCMD %#x (resource %u)\n", status, polls * DEPCMD_POLL_US, val, last_rsc);
+	}
 	return (int)status;
+}
+
+/* an endpoint command, logged in full (spec 041 s2): used for ep0, physical 0 and 1, and CLEARSTALL on any endpoint */
+static int
+ep_cmd(unsigned n, uint32_t cmd, uint32_t p0, uint32_t p1, uint32_t p2)
+{
+	return ep_run(n, cmd, p0, p1, p2, false);
+}
+
+/*
+ * The quiet variant (spec 042 s2.4): the first command on each physical endpoint is logged in full (so the TRB address of
+ * the first STARTTRANSFER on 2, 3 and 7 is in the log, risk 1); after that only a non-zero status or a timeout is logged.
+ */
+static int
+ep_cmd_q(unsigned n, uint32_t cmd, uint32_t p0, uint32_t p1, uint32_t p2)
+{
+	bool quiet = q_seen[n];
+
+	q_seen[n] = true;
+	return ep_run(n, cmd, p0, p1, p2, quiet);
 }
 
 /* a transfer on physical n from the TRB at off in the control page: STARTTRANSFER, PA high in par0, PA low in par1 */
@@ -419,6 +529,21 @@ trb_put(uint32_t off, uint64_t buf_pa, uint32_t size, uint32_t ctrl)
 	__asm__ volatile ("dmb oshst" ::: "memory");
 	t[3] = ctrl;
 	hakios_barrier();
+}
+
+/*
+ * A TRB the core may own (s1, stage 4): its HWO is read first, after the core's writes are visible; a TRB with HWO set is
+ * never written. Logged and refused if so.
+ */
+static bool
+trb_free(uint32_t off, const char *what)
+{
+	__asm__ volatile ("dmb oshld" ::: "memory");
+	if ((*ctl_word(off + TRB_WORD_CTRL_OFF) & TRB_HWO) != 0) {
+		tell("usbnet: %s: the TRB at %#x is still the core's (HWO set): not written\n", what, off);
+		return false;
+	}
+	return true;
 }
 
 /* the armed SETUP (s3 a): the TRB at 0x000 points at the setup buffer, STARTTRANSFER on physical 0 */
@@ -460,6 +585,334 @@ ep0_status_start(unsigned ep)
 	ep0_state = DWC3_EP0_STATUS;
 }
 
+/* ---- stage 4 data path (spec 042 s2.1 to s2.4) ---- */
+
+/* the transfer on physical n from the TRB at trb_off: STARTTRANSFER through ep_cmd_q (the first one is logged in full) */
+static int
+data_start(unsigned phys, uint32_t trb_off)
+{
+	uint64_t pa = cur.ctl_pa + trb_off;
+	int rc = ep_cmd_q(phys, DEPCMD_STARTTRANSFER, (uint32_t)(pa >> 32), (uint32_t)pa, 0);
+
+	if (rc == 0) {
+		started[phys] = true;
+		xfer_rsc[phys] = last_rsc;
+	}
+	return rc;
+}
+
+/*
+ * RX arm (s2 "RX arm", s2.1): the one RX TRB at 0x020 on physical 2, the buffer at 0x1000, 2048 bytes, one-shot. Re-armed
+ * after every RX completion while the link is up. A failed start is fatal (release).
+ */
+static void
+rx_arm(void)
+{
+	if (!data_up || started[PHYS_BULK_OUT] || failed) {
+		return;
+	}
+	if (!trb_free(TRB_BULK_OUT_OFF, "rx")) {
+		failed = true;
+		return;
+	}
+	trb_put(TRB_BULK_OUT_OFF, cur.ctl_pa + RX_BUF_OFF, RX_BUF_BYTES, TRB_CTRL_ONESHOT);
+	if (data_start(PHYS_BULK_OUT, TRB_BULK_OUT_OFF) != 0) {
+		failed = true;
+	}
+}
+
+/*
+ * TX start (s2 "TX start", s2.2): the head of the queue goes out on physical 3, from the TRB at 0x030, one-shot, one frame
+ * in flight. Called by the usbnet thread only, after every drain and after a TX completion, with no lock held.
+ */
+static void
+tx_kick(void)
+{
+	uint32_t s, len;
+
+	if (failed) {
+		return;
+	}
+	lck_mtx_lock(&tx_lock);
+	if (!data_up || tx_busy || tx_count == 0) {
+		lck_mtx_unlock(&tx_lock);
+		return;
+	}
+	s = tx_head;
+	len = tx_len[s];
+	tx_busy = true;
+	lck_mtx_unlock(&tx_lock);
+
+	if (!trb_free(TRB_BULK_IN_OFF, "tx")) {
+		failed = true;
+		return;
+	}
+	trb_put(TRB_BULK_IN_OFF, cur.ctl_pa + TX_SLOT_AT(s), len, TRB_CTRL_ONESHOT);
+	if (data_start(PHYS_BULK_IN, TRB_BULK_IN_OFF) != 0) {
+		failed = true;
+	}
+}
+
+/*
+ * Notifications (s2.3): one in flight on physical 7, from the TRB at 0x040 with its buffer at 0x3800. The next one waits
+ * for the completion. Returns 0 when one was started; nothing is started while one is in flight.
+ */
+static int
+notify_start(void)
+{
+	const uint8_t *src;
+	uint32_t len, i;
+
+	if (notify_next == NOTIFY_NONE || !data_up || started[PHYS_INT_IN] || failed) {
+		return -1;
+	}
+	if (notify_next == NOTIFY_SPEED) {
+		src = notify_speed;
+		len = NOTIFY_SPEED_LEN;
+	} else {
+		src = notify_connected;
+		len = NOTIFY_CONNECTED_LEN;
+	}
+	if (!trb_free(TRB_NOTIFY_OFF, "notify")) {
+		failed = true;
+		return -1;
+	}
+	notify_inflight = notify_next;
+	notify_next = NOTIFY_NONE;
+	for (i = 0; i < len; i++) {
+		*(volatile uint8_t *)(cur.ctl_va + NOTIFY_BUF_OFF + i) = src[i];
+	}
+	trb_put(TRB_NOTIFY_OFF, cur.ctl_pa + NOTIFY_BUF_OFF, len, TRB_CTRL_ONESHOT);
+	if (data_start(PHYS_INT_IN, TRB_NOTIFY_OFF) != 0) {
+		failed = true;
+		return -1;
+	}
+	return 0;
+}
+
+/* the first half of data_down (s2.3): the link goes down and the queue is emptied, under the lock; no DEPCMD */
+static void
+data_stop(void)
+{
+	lck_mtx_lock(&tx_lock);
+	queued_at_stop = tx_count;
+	data_was_up = data_was_up || data_up;
+	data_up = false;
+	tx_count = 0;
+	tx_head = 0;
+	tx_busy = false;
+	lck_mtx_unlock(&tx_lock);
+}
+
+/*
+ * The second half of data_down (s2.3): ENDTRANSFER|FORCERM (no CMDIOC, not polled, 1 ms) on physical 2, 3 and 7 that have
+ * a transfer started; their TRB control words are zeroed. Logged once, with the reason. Called by data_down(), and by
+ * usbnet_dwc3_quiesce() between R1(a) and R1(b) (spec 042 risk 8: ep0 is back in SETUP by then).
+ */
+static void
+data_end(const char *reason)
+{
+	static const struct {
+		unsigned phys;
+		uint32_t off;
+	} trbs[3] = {
+		{ PHYS_BULK_OUT, TRB_BULK_OUT_OFF },
+		{ PHYS_BULK_IN, TRB_BULK_IN_OFF },
+		{ PHYS_INT_IN, TRB_NOTIFY_OFF },
+	};
+	unsigned i, ended = 0;
+
+	for (i = 0; i < 3; i++) {
+		unsigned p = trbs[i].phys;
+
+		if (started[p]) {
+			ended++;
+			(void)ep_cmd_q(p, DEPCMD_ENDTRANSFER | DEPCMD_HIPRI_FORCERM | (xfer_rsc[p] << DEPCMD_RSC_SHIFT), 0, 0, 0);
+			started[p] = false;
+		}
+		if (cur.ctl_va != 0) {
+			*ctl_word(trbs[i].off + TRB_WORD_CTRL_OFF) = 0;
+			hakios_barrier();
+		}
+	}
+	notify_next = NOTIFY_NONE;
+	notify_inflight = NOTIFY_NONE;
+	if (ended != 0 || data_was_up) {
+		tell("usbnet: data: down (%s): %u transfers ended, %u queued frames dropped\n", reason, ended, queued_at_stop);
+	}
+	data_was_up = false;
+	queued_at_stop = 0;
+}
+
+/* the link goes down (s2.3): data_stop, then data_end; the one exit for every case that takes the data path down */
+static void
+data_down(const char *reason)
+{
+	data_stop();
+	data_end(reason);
+}
+
+/*
+ * SET_INTERFACE 1 alt 1 in CONFIGURED (s2.3), with the data path wanted (usbnet_step 2): the link comes up. CLEARSTALL on
+ * the bulk pair, the queue is empty, RX is armed, NETWORK_CONNECTION is sent. Four DEPCMDs; nothing slow. A selection
+ * while the link is up takes it down first. Nothing happens while the release runs or after a fatal error.
+ */
+static void
+data_up_alt1(void)
+{
+	if (!data_wanted || releasing || failed) {
+		return;
+	}
+	if (data_up) {
+		data_down("alt 1 again");
+	}
+	/* inferred: check against Linux (the databook's Clear Stall resets the sequence number; Linux reaches the same by
+	 * disabling and re-enabling the endpoints; harmless when not stalled) */
+	if (ep_cmd(PHYS_BULK_OUT, DEPCMD_CLEARSTALL, 0, 0, 0) != 0 || ep_cmd(PHYS_BULK_IN, DEPCMD_CLEARSTALL, 0, 0, 0) != 0) {
+		failed = true;
+		return;
+	}
+	lck_mtx_lock(&tx_lock);
+	data_up = true;
+	tx_count = 0;
+	tx_head = 0;
+	tx_busy = false;
+	lck_mtx_unlock(&tx_lock);
+
+	rx_arm();
+	notify_next = NOTIFY_CONNECTED;
+	(void)notify_start();
+	if (!failed) {
+		tell("usbnet: data: alt 1: RX armed, NETWORK_CONNECTION sent\n");
+	}
+}
+
+/*
+ * XferComplete on physical 2 (s2.1): one frame. A bad one (BUSERR, a TRBSTS, HWO still set, or a length outside 14 to
+ * 1514) is counted and logged, not delivered. A good one goes to the link's receive (copied; the buffer is ours again on
+ * return). Then RX is re-armed. The TX lock is not held here.
+ */
+static void
+rx_done(uint32_t ev)
+{
+	uint32_t word, rem, sts, len;
+	uint32_t st = (ev >> EVT_STATUS_SHIFT) & EVT_STATUS_MASK;
+	bool hwo;
+
+	started[PHYS_BULK_OUT] = false;
+	if (!data_up) {
+		return;
+	}
+	__asm__ volatile ("dmb oshld" ::: "memory");
+	word = *ctl_word(TRB_BULK_OUT_OFF + TRB_WORD_SIZE_OFF);
+	rem = word & TRB_SIZE_MASK;
+	sts = (word >> TRB_STS_SHIFT) & 0xfu;
+	len = RX_BUF_BYTES - rem;
+	hwo = (*ctl_word(TRB_BULK_OUT_OFF + TRB_WORD_CTRL_OFF) & TRB_HWO) != 0;
+	/* inferred: check against Linux (a host ZLP ends a frame of exactly 512 or 1024 bytes, CDC ECM 1.2 [V: f_ecm.c]); a
+	 * missing ZLP merges two frames, which the length test catches */
+	if ((st & EVT_STS_BUSERR) != 0 || sts != 0 || hwo || len < ETH_HDR_BYTES || len > HAKIOS_NET_FRAME_MAX) {
+		data_cnt[C_RX_BAD]++;
+		if (bad_rx_logged < BAD_LOG_MAX) {
+			bad_rx_logged++;
+			tell("usbnet: data: rx bad: event %#x, length %u, TRBSTS %u, HWO %u\n", ev, len, sts, hwo ? 1u : 0u);
+		}
+	} else {
+		hakios_net_input_unit(USBNET_UNIT, (const uint8_t *)(cur.ctl_va + RX_BUF_OFF), len);
+		data_cnt[C_RX_FRAMES]++;
+		data_cnt[C_RX_BYTES] += len;
+	}
+	rx_arm();
+}
+
+/*
+ * XferComplete on physical 3 (s2.1): the frame at the head is done. It leaves the queue and the next one goes out. The
+ * lock is released before tx_kick(), which takes it itself. A completion after data_stop() is ignored.
+ */
+static void
+tx_done(uint32_t ev)
+{
+	uint32_t st = (ev >> EVT_STATUS_SHIFT) & EVT_STATUS_MASK;
+	bool bus_error = (st & EVT_STS_BUSERR) != 0;
+
+	started[PHYS_BULK_IN] = false;
+	lck_mtx_lock(&tx_lock);
+	if (!data_up || !tx_busy) {
+		lck_mtx_unlock(&tx_lock);
+		return;
+	}
+	tx_busy = false;
+	if (bus_error) {
+		data_cnt[C_TX_BAD]++;
+	} else {
+		data_cnt[C_TX_FRAMES]++;
+		data_cnt[C_TX_BYTES] += tx_len[tx_head];
+	}
+	tx_head = (tx_head + 1) % TX_SLOTS;
+	tx_count--;
+	lck_mtx_unlock(&tx_lock);
+
+	if (bus_error && bad_tx_logged < BAD_LOG_MAX) {
+		bad_tx_logged++;
+		tell("usbnet: data: tx bad: event %#x\n", ev);
+	}
+	tx_kick();
+}
+
+/*
+ * XferComplete on physical 7 (s2.1): a notification is done. The SPEED_CHANGE follows NETWORK_CONNECTION when enabled
+ * (spec 042 s2.3: after the connection's completion, as f_ecm orders them).
+ */
+static void
+notify_done(uint32_t ev)
+{
+	uint32_t done = notify_inflight;
+
+	started[PHYS_INT_IN] = false;
+	notify_inflight = NOTIFY_NONE;
+	if ((((ev >> EVT_STATUS_SHIFT) & EVT_STATUS_MASK) & EVT_STS_BUSERR) != 0) {
+		tell("usbnet: data: notification: bus error (event %#x)\n", ev);
+	}
+	if (!data_up) {
+		return;
+	}
+	if (done == NOTIFY_CONNECTED && NOTIFY_SPEED_ENABLED) {
+		notify_next = NOTIFY_SPEED;
+	}
+	(void)notify_start();
+}
+
+/*
+ * An endpoint event on physical 2 and up (s2.1; dispatch() calls it for those): XferComplete on the three data endpoints
+ * is handled; any other event is counted as a bad event and logged (the first 8 only).
+ */
+static void
+usbnet_data_event(uint32_t ev)
+{
+	uint32_t ep = (ev >> EVT_PHYS_SHIFT) & EVT_PHYS_MASK;
+	uint32_t type = (ev >> EVT_TYPE_SHIFT) & EVT_TYPE_MASK;
+
+	if (type == EVT_EP_XFER_COMPLETE) {
+		if (ep == PHYS_BULK_OUT) {
+			rx_done(ev);
+			return;
+		}
+		if (ep == PHYS_BULK_IN) {
+			tx_done(ev);
+			return;
+		}
+		if (ep == PHYS_INT_IN) {
+			notify_done(ev);
+			return;
+		}
+	}
+	data_cnt[C_BAD_EVENTS]++;
+	if (bad_ev_logged < BAD_LOG_MAX) {
+		bad_ev_logged++;
+		tell("usbnet: data: bad event %#x (EP%u, type %u): logged only\n", ev, ep, type);
+	}
+}
+
 static int configure_data_eps(void);
 
 /* the effect of a request the handler answered (s6): DCFG for the address, the endpoints for the configuration */
@@ -479,6 +932,8 @@ apply_effect(const struct usbnet_reply *r)
 		break;
 	case UE_CONFIG:
 		if (r->arg == 0) {
+			/* stage 4 (s2.3): the data endpoints end before DALEPENA takes them away */
+			data_down("SET_CONFIGURATION 0");
 			reg_step("DALEPENA", R_DALEPENA, DALEPENA_EP0);
 			dev.state = DWC3_DEV_ADDRESS;
 			dev.config = 0;
@@ -498,6 +953,12 @@ apply_effect(const struct usbnet_reply *r)
 			dev.alt[phys_i] = (uint8_t)r->arg2;
 		}
 		tell("usbnet: interface %u alt %u\n", (unsigned)r->arg, (unsigned)r->arg2);
+		/* stage 4 (s2.3): interface 1 is the CDC data interface; alt 1 brings the link up, alt 0 takes it down */
+		if (phys_i == 1 && r->arg2 == 1 && dev.state == DWC3_DEV_CONFIGURED) {
+			data_up_alt1();
+		} else if (phys_i == 1 && r->arg2 == 0) {
+			data_down("alt 0");
+		}
 		break;
 	case UE_CLEAR_HALT:
 	case UE_SET_HALT:
@@ -718,12 +1179,14 @@ ep0_event(uint32_t ev)
 	}
 }
 
-/* the cleanup of a bus reset or a disconnect (s4, s3 a): the transfers end, the device goes back to DEFAULT */
+/* the cleanup of a bus reset or a disconnect (s4, s3 a): the data path goes down first (stage 4), then the transfers
+ * end and the device goes back to DEFAULT */
 static void
 bus_clean(const char *reason)
 {
 	unsigned n;
 
+	data_down(reason);
 	tell("usbnet: %s: ending the outstanding transfers\n", reason);
 	for (n = 0; n < 8; n++) {
 		if (!started[n]) {
@@ -832,7 +1295,7 @@ dispatch(uint32_t ev)
 		if (ep <= 1) {
 			ep0_event(ev);
 		} else {
-			tell("usbnet: EP%u event (no transfer in 3c): logged only\n", ep);
+			usbnet_data_event(ev);
 		}
 	} else if ((ev & EVT_DEV_BYTE_MASK) == EVT_DEV_MARK) {
 		dev_event(ev);
@@ -845,12 +1308,15 @@ dispatch(uint32_t ev)
  * Drains the event buffer (s4): n = GEVNTCOUNT & 0xfffc bytes; for each word at evt_pos: the raw word is logged
  * (except a repeat of an ep0 XferNotReady(DATA)), dispatched, cleared, and the position advances with the wrap at
  * 4096. Then GEVNTCOUNT is written with the bytes handled. With dispatch_events false (the quiesce's halt wait) the
- * events are acknowledged and not dispatched.
+ * events are acknowledged and not dispatched. Stage 4 (s2.4): the raw line is for device events and physical 0 and 1
+ * only, plus the first 8 events of physical 2, 3 and 7; the acknowledgement line only when the pass had a device or a
+ * physical 0 or 1 event.
  */
 static uint32_t
 drain(bool dispatch_events)
 {
 	uint32_t cnt, handled = 0, ev;
+	bool device, ctl, ctl_pass = false;
 
 	cnt = rd(cur.dwc3 + R_GEVNTCOUNT) & GEVNTCOUNT_MASK;
 	if (cnt == 0) {
@@ -859,8 +1325,18 @@ drain(bool dispatch_events)
 	__asm__ volatile ("dmb oshld" ::: "memory");
 	while (handled < cnt) {
 		ev = *(volatile uint32_t *)(cur.evt_va + evt_pos);
+		device = (ev & EVT_ENDPOINT_BIT) != 0;
+		ctl = device || ((ev >> EVT_PHYS_SHIFT) & EVT_PHYS_MASK) <= 1;
+		if (ctl) {
+			ctl_pass = true;
+		}
 		if (!(ev == last_ev && is_ep0_nr_data(ev))) {
-			tell("usbnet: event %#x\n", ev);
+			if (ctl) {
+				tell("usbnet: event %#x\n", ev);
+			} else if (raw_data_logged < RAW_DATA_LOG_MAX) {
+				raw_data_logged++;
+				tell("usbnet: event %#x (data endpoint, first %u only)\n", ev, RAW_DATA_LOG_MAX);
+			}
 		}
 		last_ev = ev;
 		if (ev == 0) {
@@ -876,7 +1352,9 @@ drain(bool dispatch_events)
 			break;
 		}
 	}
-	tell("usbnet: step: GEVNTCOUNT <- %#x (acknowledged)\n", handled);
+	if (ctl_pass) {
+		tell("usbnet: step: GEVNTCOUNT <- %#x (acknowledged)\n", handled);
+	}
 	wr(cur.dwc3 + R_GEVNTCOUNT, handled);
 	return handled;
 }
@@ -913,6 +1391,31 @@ usbnet_dwc3_prepare(const struct usbnet_hw *hw)
 	dev.config = 0;
 	dev.alt[0] = 0;
 	dev.alt[1] = 0;
+
+	/* stage 4 (s2.2 to s2.4): the data path starts down; the queue, the counters and the logs are per claim. data_wanted
+	 * is not reset: the glue sets it (usbnet_step) before prepare. */
+	releasing = false;
+	lck_mtx_lock(&tx_lock);
+	data_up = false;
+	tx_head = 0;
+	tx_count = 0;
+	tx_busy = false;
+	lck_mtx_unlock(&tx_lock);
+	queued_at_stop = 0;
+	data_was_up = false;
+	notify_next = NOTIFY_NONE;
+	notify_inflight = NOTIFY_NONE;
+	raw_data_logged = 0;
+	bad_rx_logged = 0;
+	bad_tx_logged = 0;
+	bad_ev_logged = 0;
+	for (n = 0; n < 8; n++) {
+		q_seen[n] = false;
+	}
+	for (i = 0; i < C_COUNT; i++) {
+		data_cnt[i] = 0;
+		data_cnt_printed[i] = 0;
+	}
 
 	/* step 1: read and log; the core must be halted and DCTL.RUN_STOP clear */
 	dcfg = rd(cur.dwc3 + R_DCFG);
@@ -996,7 +1499,10 @@ usbnet_dwc3_connect(void)
 	}
 }
 
-/* section 4: the event loop, one pass; the glue calls it every 1 ms */
+/*
+ * section 4: the event loop, one pass; the glue calls it every 1 ms. Stage 4: after the events, the next TX frame goes out
+ * if the link is up and the one before is done (spec 042 s2.2).
+ */
 int
 usbnet_dwc3_poll(void)
 {
@@ -1007,10 +1513,18 @@ usbnet_dwc3_poll(void)
 	if (failed) {
 		return -1;
 	}
+	tx_kick();
+	if (failed) {
+		return -1;
+	}
 	return (dev.state == DWC3_DEV_CONFIGURED) ? 1 : 0;
 }
 
-/* section 5, R1 to R3 (every exit): the transfers end, the core halts while the events are acknowledged */
+/*
+ * section 5, R1 to R3 (every exit): the transfers end, the core halts while the events are acknowledged. Stage 4 (s2.3,
+ * spec 042 risk 8): the data path goes down first (no new arm, no new queueing); its ENDTRANSFERs are issued between R1(a),
+ * when ep0 is back in SETUP, and R1(b).
+ */
 void
 usbnet_dwc3_quiesce(void)
 {
@@ -1018,6 +1532,8 @@ usbnet_dwc3_quiesce(void)
 	uint32_t dsts, got = 0;
 	bool halted = false;
 
+	data_stop();
+	releasing = true;
 	if (cur.dwc3 == 0) {
 		tell("usbnet: release: no controller mapped: nothing written\n");
 		return;
@@ -1038,7 +1554,9 @@ usbnet_dwc3_quiesce(void)
 			}
 			delay_for_interval(DSTS_POLL_MS, NSEC_PER_MSEC);
 		}
-		/* R1(b): ENDTRANSFER with force removal on physical 2 and up that have a started transfer (none in 3c) */
+		/* stage 4: the data transfers end here, with ep0 in SETUP (spec 042 risk 8) */
+		data_end("release");
+		/* R1(b): ENDTRANSFER with force removal on physical 2 and up that have a started transfer (none after data_end) */
 		for (n = 2; n < 8; n++) {
 			if (started[n]) {
 				tell("usbnet: release: ending the transfer on EP%u\n", n);
@@ -1088,4 +1606,104 @@ usbnet_dwc3_summary(void)
 	tell("usbnet: summary: bus resets %u, setups %u, stalls %u, speed %s, address %u, configuration %u%s\n",
 	    n_resets, n_setups, n_stalls, speed_known ? speed_name(speed) : "none", addr, (unsigned)dev.config,
 	    failed ? " (a fatal error was seen)" : "");
+}
+
+/*
+ * spec 042 s2.2: the link's transmit (net.h's hakios_net_link.transmit). Called by net.c under its own lock, from any
+ * thread, never from interrupt context. Copies the frame into the next free slot under tx_lock; writes no register. A
+ * frame of exactly 512 or 1024 bytes gets one pad byte (the ZLP rule). Returns false when dropped: the link is down (net.c
+ * counts that drop), or the 4 slots are full (counted here as dropped tx-full).
+ */
+bool
+usbnet_dwc3_transmit(mbuf_t packet, size_t length)
+{
+	uint32_t s;
+	uint8_t *slot;
+
+	if (length < ETH_HDR_BYTES || length > HAKIOS_NET_FRAME_MAX) {
+		return false;
+	}
+	lck_mtx_lock(&tx_lock);
+	if (!data_up) {
+		lck_mtx_unlock(&tx_lock);
+		return false;
+	}
+	if (tx_count == TX_SLOTS) {
+		data_cnt[C_TX_FULL]++;
+		lck_mtx_unlock(&tx_lock);
+		return false;
+	}
+	s = (tx_head + tx_count) % TX_SLOTS;
+	slot = (uint8_t *)(cur.ctl_va + TX_SLOT_AT(s));
+	if (mbuf_copydata(packet, 0, length, slot) != 0) {
+		lck_mtx_unlock(&tx_lock);
+		return false;
+	}
+	if (length % ZLP_MULTIPLE == 0) {
+		/* the ZLP rule (s2.2): one pad byte; the IP length field makes the receiver ignore it [V: Bergamota 0075] */
+		slot[length] = 0;
+		length++;
+	}
+	/* the slot is read by the controller's DMA after the usbnet thread starts it: the copy is ordered before the queue
+	 * entry that makes it visible (spec 041 s1 discipline; the lock's release is not enough on its own for the controller) */
+	__asm__ volatile ("dmb oshst" ::: "memory");
+	tx_len[s] = (uint32_t)length;
+	tx_count++;
+	lck_mtx_unlock(&tx_lock);
+	return true;
+}
+
+/* spec 042 s2.3: 1 while the link is up, 0 otherwise */
+int
+usbnet_dwc3_link(void)
+{
+	int up;
+
+	lck_mtx_lock(&tx_lock);
+	up = data_up ? 1 : 0;
+	lck_mtx_unlock(&tx_lock);
+	return up;
+}
+
+/* spec 042 s2.4: one counter line, when anything changed since the last one */
+void
+usbnet_dwc3_data_stats(void)
+{
+	uint32_t snap[C_COUNT];
+	uint32_t i;
+	bool changed = false;
+
+	lck_mtx_lock(&tx_lock);
+	for (i = 0; i < C_COUNT; i++) {
+		snap[i] = data_cnt[i];
+	}
+	lck_mtx_unlock(&tx_lock);
+	for (i = 0; i < C_COUNT; i++) {
+		if (snap[i] != data_cnt_printed[i]) {
+			changed = true;
+		}
+	}
+	if (!changed) {
+		return;
+	}
+	for (i = 0; i < C_COUNT; i++) {
+		data_cnt_printed[i] = snap[i];
+	}
+	tell("usbnet: data: rx %u frames %u bytes, tx %u frames %u bytes, dropped tx-full %u, rx-bad %u, tx-bad %u, bad events %u\n",
+	    snap[C_RX_FRAMES], snap[C_RX_BYTES], snap[C_TX_FRAMES], snap[C_TX_BYTES], snap[C_TX_FULL],
+	    snap[C_RX_BAD], snap[C_TX_BAD], snap[C_BAD_EVENTS]);
+}
+
+/*
+ * spec 042 usbnet_step: the data path off (0) or on (1). Called by the usbnet thread, before prepare. Turning it off while
+ * the link is up takes the link down (DEPCMDs, on the usbnet thread).
+ */
+void
+usbnet_dwc3_set_data(int on)
+{
+	data_wanted = (on != 0);
+	tell("usbnet: data path %s (usbnet_step)\n", data_wanted ? "on" : "off");
+	if (!data_wanted && data_up) {
+		data_down("data path off");
+	}
 }

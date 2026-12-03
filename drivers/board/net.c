@@ -25,10 +25,12 @@
 #include <net/if_media.h>
 #include <net/if_types.h>
 #include <net/kpi_interface.h>
+#include <net/kpi_protocol.h>
 #include <netinet/in.h>
 #include <pexpert/pexpert.h>
 #include <sys/kern_event.h>
 #include <sys/kpi_mbuf.h>
+#include <sys/kpi_socket.h>
 #include <sys/proc.h>
 #include <sys/board/net.h>
 #include <sys/sockio.h>
@@ -428,6 +430,71 @@ hakios_net_attach(const struct hakios_net_link *link)
 		hakios_net_link_state_unit(unit, false);
 	}
 	return true;
+}
+
+/*
+ * An IPv4 address in a sockaddr_in: the family, the length, the address in network order. Takes a void *
+ * because ifaliasreq's fields are struct sockaddr, or struct sockaddr_in where the compiler checks pointers.
+ */
+static void
+net_sockaddr_in(void *sa, uint32_t host)
+{
+	struct sockaddr_in *in = sa;
+
+	in->sin_len = (uint8_t)sizeof(*in);
+	in->sin_family = AF_INET;
+	in->sin_port = 0;
+	in->sin_addr.s_addr = htonl(host);
+}
+
+/*
+ * The address of en<unit>, and up. Nothing in this tree sends the address to a board interface (configd
+ * has no service for en2, see spec 042), so the kernel makes the calls ifconfig would: the protocol on
+ * the interface, then SIOCAIFADDR on a socket (the stack adds the route for the network with it), then
+ * the flags. Called once the interface is attached; the ioctl's own path runs in the kernel's context
+ * (sock_ioctl passes kernproc), so the privilege check of in_control passes.
+ */
+int
+hakios_net_set_ipv4_unit(unsigned unit, uint32_t addr, uint32_t mask)
+{
+	struct net_if *n = net_if_unit(unit);
+	struct ifaliasreq request;
+	uint32_t broadcast = addr | ~mask;
+	socket_t so = NULL;
+	errno_t error;
+
+	if (n == NULL) {
+		printf("net: en%u is not attached: no address\n", unit);
+		return ENXIO;
+	}
+	/* EEXIST: the protocol is on the interface already (plumbed before), which is what is wanted */
+	error = proto_plumb(PF_INET, n->ifp);
+	printf("net: en%u: proto_plumb(PF_INET) %d\n", unit, error);
+	if (error != 0 && error != EEXIST) {
+		return error;
+	}
+	error = sock_socket(PF_INET, SOCK_DGRAM, 0, NULL, NULL, &so);
+	printf("net: en%u: socket for the address %d\n", unit, error);
+	if (error != 0) {
+		return error;
+	}
+	/* zeroed, so the sockaddr_in's padding and the unused fields are zero as ifconfig leaves them */
+	memset(&request, 0, sizeof(request));
+	snprintf(request.ifra_name, sizeof(request.ifra_name), "en%u", unit);
+	net_sockaddr_in(&request.ifra_addr, addr);
+	net_sockaddr_in(&request.ifra_broadaddr, broadcast);
+	net_sockaddr_in(&request.ifra_mask, mask);
+	error = sock_ioctl(so, SIOCAIFADDR, &request);
+	sock_close(so);
+	printf("net: en%u %u.%u.%u.%u/%u (SIOCAIFADDR %d)\n", unit, addr >> 24, addr >> 16 & 0xff, addr >> 8 & 0xff,
+	    addr & 0xff, __builtin_popcount(mask), error);
+	if (error != 0) {
+		return error;
+	}
+	/* IFF_UP and IFF_RUNNING together: with no configd, nobody else sends SIOCSIFFLAGS (see net_ioctl) */
+	error = ifnet_set_flags(n->ifp, IFF_UP | IFF_RUNNING, IFF_UP | IFF_RUNNING);
+	printf("net: en%u up and running (flags %d)\n", unit, error);
+	return error;
 }
 
 void

@@ -166,9 +166,19 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 			last_battery = READ_SYSREG(CNTVCT_EL0);
 		}
 		if (arrived && live != NULL) {
+			/* the kernel's heartbeat is written by another core: look at memory, not at our copy */
+			flush_dcache((uint64_t)(uintptr_t)&live->heartbeat, (uint64_t)(uintptr_t)&live->heartbeat + 8);
 			if (live->heartbeat != last_beat) {
 				last_beat = live->heartbeat;
 				last_beat_at = READ_SYSREG(CNTVCT_EL0);
+				/*
+				 * While the kernel holds the USB controller no host command can arrive, so a kernel whose
+				 * heartbeat advances counts as host contact for the dead-man switch (it matters on boards whose
+				 * hypervisor has the watchdog; spec 042 section 4).
+				 */
+				if (usb_given) {
+					host_last_cmd = last_beat_at;
+				}
 			} else if (seconds_since(last_beat_at) >= SILENCE_SECONDS) {
 				log_of_hung_kernel(live, slide);
 				status = OTHER_CPU_HUNG;
