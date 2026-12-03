@@ -382,6 +382,38 @@ rpmh_resource(const char *name, uint16_t *levels, unsigned *level_count)
 	return hakios_cmd_db_levels(cmd_db, CMD_DB_SIZE, name, levels, 16, level_count);
 }
 
+/* What RPMh has at an address (the other way round from rpmh_resource): the GMU's power-down and wake commands are given by address. */
+static void
+show_rpmh_address(uint32_t address)
+{
+	uint16_t levels[16];
+	unsigned count = 0, shown = 0;
+
+	if (cmd_db == NULL) {
+		rpmh_resource("cx.lvl", levels, &count);        /* (maps the database) */
+	}
+	for (unsigned slave = 0; slave < CMD_DB_SLAVES; slave++) {
+		for (unsigned i = 0;; i++) {
+			const struct cmd_db_entry *entry = hakios_cmd_db_entry(cmd_db, CMD_DB_SIZE, slave, i);
+			char name[9];
+
+			if (entry == NULL) {
+				break;
+			}
+			if (entry->address != address) {
+				continue;
+			}
+			memcpy(name, entry->id, 8);
+			name[8] = 0;
+			printf("adreno: %u: RPMh address %#x is \"%s\" (kind %u)\n", step, address, name, cmd_db->slave[slave].id);
+			shown++;
+		}
+	}
+	if (shown == 0) {
+		printf("adreno: %u: RPMh has nothing at %#x\n", step, address);
+	}
+}
+
 static void
 show_rpmh_resource(const char *name)
 {
@@ -1261,7 +1293,7 @@ step_gmu_memory(void)
 
 #define SMMU_S2CR_FAULT         (2u << 16)
 #define SMMU_SMR_VALID          (1u << 31)
-#define SMMU_STREAM_MASK        0x400           /* dt: the second cell of every "iommus" of this SMMU */
+#define SMMU_STREAM_MASK        (GEN1 ? 0u : 0x400u)    /* dt: the second cell of every "iommus" of this SMMU; the A618's SMMU has 3-bit stream ids (spec 044 section 3.2) */
 #define SMMU_SCTLR_ON           (1u << 0 | 1u << 1 | 1u << 2 | 1u << 5 | 1u << 12) /* on; faults recorded, no interrupt */
 
 /* Push what this processor has written to a stretch of memory out of its cache, and forget it: the GPU block reads memory. */
@@ -1755,6 +1787,15 @@ step_zap_signature(void)
 #define GMU_MATCH               1               /* entry of the stream table; 0 is kept for the 3D core */
 #define GMU_GEN1_DTCM_ADDRESS   0x00040000u     /* a6xx_gmu_fw_load: the data memory before the 650 family */
 #define GMU_RAW_MAX             0x8000u         /* the legacy GMU's firmware: one raw image of code then data memory */
+/* the legacy GMU's memory (spec 044 section 3.2: KGSL's ranges with Linux's sizes), all through the GPU SMMU, stream 5 */
+#define GMU_GEN1_ICACHE_ADDRESS 0x00004000u
+#define GMU_GEN1_DCACHE_ADDRESS 0x00044000u
+#define GMU_GEN1_CACHE_SIZE     0x3c000u
+#define GMU_GEN1_DUMMY_ADDRESS  0x60000000u     /* the first allocation, as KGSL has it */
+#define GMU_GEN1_HFI_ADDRESS    0x60100000u
+#define GMU_GEN1_DEBUG_ADDRESS  0x60200000u
+#define GMU_GEN1_LOG_ADDRESS    0x60300000u
+#define GMU_GEN1_BUFFER_SIZE    0x4000u
 
 struct gmu_firmware_block {
 	uint32_t address, size, type, value;
@@ -1764,6 +1805,7 @@ struct gmu_firmware_block {
 
 static struct gpu_space gmu_space = { .name = "the GMU", .context = 1 };
 static struct gpu_block gmu_blocks[12], gmu_log, gmu_hfi;
+static struct gpu_block gmu_dummy, gmu_icache, gmu_dcache, gmu_debug;      /* (the legacy GMU's: the log and the message table are the two above) */
 static unsigned gmu_block_count;
 static const uint8_t *gmu_firmware;
 static uint64_t gmu_firmware_size;
@@ -1807,7 +1849,22 @@ step_gmu_space(void)
 		}
 		printf("adreno: %u: a raw image of %llu bytes, stack in the data memory, start in the code memory: the "
 		    "legacy form\n", step, gmu_firmware_size);
-		return true;
+		/* the memory the GMU's requests reach, and the SMMU context and stream that map it (the first writes to the SMMU) */
+		if (!block_new(&gmu_space, &gmu_dummy, GMU_GEN1_DUMMY_ADDRESS, 0x1000, PTE_GMU) ||
+		    !block_new(&gmu_space, &gmu_icache, GMU_GEN1_ICACHE_ADDRESS, GMU_GEN1_CACHE_SIZE, PTE_GMU) ||
+		    !block_new(&gmu_space, &gmu_dcache, GMU_GEN1_DCACHE_ADDRESS, GMU_GEN1_CACHE_SIZE, PTE_GMU) ||
+		    !block_new(&gmu_space, &gmu_hfi, GMU_GEN1_HFI_ADDRESS, GMU_GEN1_BUFFER_SIZE, PTE_GMU | PTE_UNPRIVILEGED) ||
+		    !block_new(&gmu_space, &gmu_debug, GMU_GEN1_DEBUG_ADDRESS, GMU_GEN1_BUFFER_SIZE, PTE_GMU | PTE_UNPRIVILEGED) ||
+		    !block_new(&gmu_space, &gmu_log, GMU_GEN1_LOG_ADDRESS, GMU_GEN1_BUFFER_SIZE, PTE_GMU | PTE_UNPRIVILEGED)) {
+			return false;
+		}
+		announce("give the SMMU's context 1 these tables and send the GMU's requests (stream 5, mask 0) through it: "
+		    "the first writes to the SMMU, the global ones (cbar, cba2r, s2cr, smr) through the hypervisor");
+		if (!smmu_layout()) {
+			return false;
+		}
+		gmu_space_is_on = true;         /* whatever of it has been written by the time something fails is taken back */
+		return space_on(&gmu_space, GMU_MATCH, GMU_STREAM);
 	}
 	announce("find the GMU's firmware, fw/a660_gmu.bin, in the small image, and make the memory it asks for");
 	gmu_firmware = image_file(gpu_profile ? gpu_profile->firmware_directory : "fw", FW_GMU, &gmu_firmware_size);
@@ -2021,6 +2078,7 @@ struct hfi_table {
 static volatile struct hfi_table *hfi;  /* the uncached view */
 
 static bool gmu_rscc_legacy(void);
+static bool gmu_pdc_look(void);
 
 /*
  * Everything the vendor's driver writes before it lets the processor go (a6xx_gmu_register_config,
@@ -2033,7 +2091,7 @@ step_gmu_start(void)
 	uint32_t result = 0;
 
 	if (GEN1) {
-		return gmu_rscc_legacy();       /* (G7b: the legacy GMU's step 15 is its RSCC program, nothing else yet) */
+		return gmu_rscc_legacy() && gmu_pdc_look();     /* (G7b: its RSCC program; G7c: and a look at the PDC, reads only) */
 	}
 	if (!cx_ready() || !gmu_space_is_on) {
 		return false;
@@ -2126,6 +2184,7 @@ step_gmu_start(void)
  * firmware has started and before the message queues are).
  */
 static struct block pdc = { "pdc", 0, 0x10000 };        /* soc: adreno { } pdc (dt: qcom,gmu "kgsl_gmu_pdc_cfg") */
+static struct block pdc_seq = { "pdc_seq", 0, 0x1000 };                 /* soc: adreno { } pdc-seq: the always-on sequencer's program, the legacy GMU's G7c */
 #define PDC_GPU_ENABLE          (4 * 0x1140)
 #define PDC_GPU_SEQ_START_ADDR  (4 * 0x1148)
 #define RSCC_PDC_SEQ_START_ADDR (4 * 0x008)
@@ -2186,6 +2245,42 @@ gmu_rscc_legacy(void)
 	}
 	printf("adreno: %u: THE LEGACY GMU'S RSCC PROGRAM IS WRITTEN: its 5 words and the command words read back as "
 	    "written; no handshake was made, the processor stays in reset\n", step);
+	return true;
+}
+
+/*
+ * The always-on sequencer's side (PDC) of the legacy GMU's power-down, and RPMh's names for the addresses its commands
+ * use: READS ONLY (spec 044, G7c). The first access to the PDC and its sequencer memory on this phone.
+ */
+static bool
+gmu_pdc_look(void)
+{
+	static const uint32_t addresses[] = { 0x30000, 0x30010, 0x30050, 0x30090, 0x50000, 0x5003c, 0x5000c, 0x5007c };
+
+	announce("look at the PDC: the always-on sequencer's part for the GPU (reads only)");
+	get(&pdc, "gpu_enable", PDC_GPU_ENABLE);
+	get(&pdc, "gpu_seq_start_addr", PDC_GPU_SEQ_START_ADDR);
+	for (unsigned tcs = 0; tcs < 2; tcs++) {
+		uint32_t base = tcs == 0 ? 4 * 0x1572 : 4 * 0x15d6;     /* the sleep TCS (1) and the wake TCS (3): control, enable bank, wait bank, command 0 */
+
+		get(&pdc, tcs == 0 ? "tcs1 control" : "tcs3 control", base);
+		get(&pdc, tcs == 0 ? "tcs1 cmd_enable_bank" : "tcs3 cmd_enable_bank", base + 4);
+		get(&pdc, tcs == 0 ? "tcs1 cmd_wait_for_cmpl_bank" : "tcs3 cmd_wait_for_cmpl_bank", base + 8);
+		get(&pdc, tcs == 0 ? "tcs1 cmd0 msgid" : "tcs3 cmd0 msgid", base + 12);
+		get(&pdc, tcs == 0 ? "tcs1 cmd0 addr" : "tcs3 cmd0 addr", base + 16);
+		get(&pdc, tcs == 0 ? "tcs1 cmd0 data" : "tcs3 cmd0 data", base + 20);
+	}
+	if (pdc_seq.phys == 0) {
+		printf("adreno: %u: the board data has no pdc-seq block: its memory is not read\n", step);
+	} else {
+		for (unsigned i = 0; i < 5; i++) {
+			get(&pdc_seq, "pdc_seq mem", 4 * i);
+		}
+	}
+	announce("ask the command database what RPMh has at the addresses the GMU's commands use");
+	for (unsigned i = 0; i < sizeof(addresses) / sizeof(addresses[0]); i++) {
+		show_rpmh_address(addresses[i]);
+	}
 	return true;
 }
 
@@ -4651,6 +4746,7 @@ blocks_of_board(void)
 	rscc.phys = board->adreno.rscc;
 	smmu.phys = board->adreno.smmu;
 	pdc.phys = board->adreno.pdc;
+	pdc_seq.phys = board->adreno.pdc_seq;
 	/* the A618's GMU and SMMU blocks are smaller than the A660 family's (spec 043 section 2) */
 	gmu.size = board->adreno.gmu_size ? board->adreno.gmu_size : 0x34000;
 	smmu.size = board->adreno.smmu_size ? board->adreno.smmu_size : 0x20000;
