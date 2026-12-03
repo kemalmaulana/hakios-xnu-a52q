@@ -122,7 +122,7 @@ static const struct adreno_board_profile *gpu_profile;
 #define FW_ZAP_MDT              (gpu_profile ? gpu_profile->zap_mdt : "a660_zap.mdt")
 
 static uint32_t last_step, skip_steps, pause_ms = 2200, fine, watch_seconds = 20;
-#define ADRENO_GEN1_LAST_STEP 16 /* raised by each stage of spec 034 section 3: G2 (step 3, reads) 2 to 3; G3a (step 4, CX switch) 3 to 4; G3b (step 5, clocks) 4 to 5; G4 (steps 6-9, reads of the GMU, RSCC and SMMU) 5 to 9; G5 (step 10, two words of the GMU's data memory) 9 to 10; G6a (step 11, TrustZone is asked which calls exist) 10 to 11; G6 (step 12, the zap shader's signature to TrustZone) 11 to 12; G7a (steps 13-14: the legacy GMU's raw firmware into its code and data memory, no GMU memory or SMMU yet; spec 044) 12 to 14; G7b (step 15 on a legacy GMU: only the RSCC program is written, the processor stays in reset; spec 044) 14 to 15; G7e (step 16 on a legacy GMU: every start register written, the HFI v1 table in memory, the processor still in reset; spec 044) 15 to 16 */
+#define ADRENO_GEN1_LAST_STEP 17 /* raised by each stage of spec 034 section 3: G2 (step 3, reads) 2 to 3; G3a (step 4, CX switch) 3 to 4; G3b (step 5, clocks) 4 to 5; G4 (steps 6-9, reads of the GMU, RSCC and SMMU) 5 to 9; G5 (step 10, two words of the GMU's data memory) 9 to 10; G6a (step 11, TrustZone is asked which calls exist) 10 to 11; G6 (step 12, the zap shader's signature to TrustZone) 11 to 12; G7a (steps 13-14: the legacy GMU's raw firmware into its code and data memory, no GMU memory or SMMU yet; spec 044) 12 to 14; G7b (step 15 on a legacy GMU: only the RSCC program is written, the processor stays in reset; spec 044) 14 to 15; G7e (step 16 on a legacy GMU: every start register written, the HFI v1 table in memory, the processor still in reset; spec 044) 15 to 16; G7f (the release) at the same cap; G7g (step 17 on a legacy GMU: the first HFI messages, INIT and FW_VERSION) 16 to 17 */
 static uint32_t step;                   /* the one being performed */
 static uint32_t speed_bin;              /* which of the GPUs of this kind the fuses say this is (step 2) */
 static uint32_t newest_step;            /* the highest one asked for: the one that has not been seen to work */
@@ -2077,6 +2077,7 @@ struct hfi_table {
 #define HFI_QUEUES              3               /* 0: ours to the GMU; 1: its answers; 2: its debugging messages */
 #define HFI_QUEUE_WORDS         1024
 #define HFI_QUEUE_AT(n)         (((uint32_t)sizeof(struct hfi_table) + 15) / 16 * 16 + 4096 * (n))
+#define HFI_QUEUE_OFFSET(n)     (GEN1 ? 0x1000u * ((n) + 1) : HFI_QUEUE_AT(n))     /* where queue n's words are, in the HFI page (the legacy GMU's: spec 044 section 3.4) */
 
 static volatile struct hfi_table *hfi;  /* the uncached view */
 
@@ -2652,7 +2653,7 @@ static bool
 hfi_receive(unsigned which, uint32_t number, uint32_t *verdict)
 {
 	volatile struct hfi_queue *queue = &hfi->queue[which];
-	volatile uint32_t *data = (volatile uint32_t *)((vm_offset_t)hfi + HFI_QUEUE_AT(which));
+	volatile uint32_t *data = (volatile uint32_t *)((vm_offset_t)hfi + HFI_QUEUE_OFFSET(which));
 	bool answered = false;
 
 	/*
@@ -2675,11 +2676,14 @@ hfi_receive(unsigned which, uint32_t number, uint32_t *verdict)
 			}
 			at = (at + 1) % HFI_QUEUE_WORDS;
 		}
-		queue->read = (at + 3) / 4 * 4 % HFI_QUEUE_WORDS;
-		if ((message[0] >> 16 & 0xf) == HFI_ANSWER && message[1] >> 20 == number) {
+		queue->read = GEN1 ? at : (at + 3) / 4 * 4 % HFI_QUEUE_WORDS;      /* (the legacy GMU's messages are not rounded to four words) */
+		if ((message[0] >> 16 & 0xf) == (GEN1 ? 2u : HFI_ANSWER) && message[1] >> 20 == number) {
 			/* (fewer than three words hold no verdict: the 0 in its place would be ours, not the GMU's yes) */
 			*verdict = words >= 3 ? message[2] : ~0u;
 			answered = true;
+			if (GEN1) {
+				printf("adreno: %u: the answer (%u words): %#x %#x %#x, then %#x %#x %#x %#x\n", step, words, message[0], message[1], message[2], message[3], message[4], message[5], message[6]);
+			}
 		} else {
 			if ((message[0] & 0xff) == HFI_ERROR) {         /* vendor's adreno_a6xx_receive_err_req */
 				/* (the GMU's bytes, not text of ours: what is not printable goes into the log as '?') */
@@ -2770,7 +2774,7 @@ static bool
 hfi_send(const char *what, uint32_t id, uint32_t *message, uint32_t words)
 {
 	volatile struct hfi_queue *queue = &hfi->queue[0];
-	volatile uint32_t *data = (volatile uint32_t *)((vm_offset_t)hfi + HFI_QUEUE_AT(0));
+	volatile uint32_t *data = (volatile uint32_t *)((vm_offset_t)hfi + HFI_QUEUE_OFFSET(0));
 	uint32_t at = queue->write % HFI_QUEUE_WORDS, number = ++hfi_number & 0xfff, verdict = 0, waiting = 0;
 	bool answered = false;
 
@@ -2778,7 +2782,7 @@ hfi_send(const char *what, uint32_t id, uint32_t *message, uint32_t words)
 	printf("adreno: %u: about to send the GMU %s: message %u, %u words, number %u\n", step, what, id, words, number);
 	snprintf(last_write, sizeof(last_write), "step %u sent the GMU message %u (%s)", step, id, what);
 	hold(true);
-	for (uint32_t i = 0; i < (words + 3) / 4 * 4; i++) {
+	for (uint32_t i = 0; i < (GEN1 ? words : (words + 3) / 4 * 4); i++) {       /* (the legacy GMU's queue is not padded) */
 		data[at] = i < words ? message[i] : 0xfafafafa;
 		at = (at + 1) % HFI_QUEUE_WORDS;
 	}
@@ -2790,13 +2794,17 @@ hfi_send(const char *what, uint32_t id, uint32_t *message, uint32_t words)
 		waiting = rd(gmu.base + GMU_GMU2HOST_INTR_INFO);
 		if (waiting & 1) {
 			wr(gmu.base + GMU_GMU2HOST_INTR_CLR, 1);
+		}
+		if ((waiting & 1) || GEN1) {            /* (the legacy GMU's interrupts are masked: its queue is looked at every time) */
 			answered = hfi_receive(1, number, &verdict);
 		}
-		if (rd(gmu.base + GMU_CM3_FW_INIT_RESULT) & GMU_FAILED) {
+		if (!GEN1 && (rd(gmu.base + GMU_CM3_FW_INIT_RESULT) & GMU_FAILED)) {    /* (0xbabeface is the legacy GMU's "started") */
 			break;
 		}
 	}
-	hfi_receive(2, ~0u, &waiting);
+	if (!GEN1) {
+		hfi_receive(2, ~0u, &waiting);
+	}
 	if (!answered || verdict != 0) {
 		printf("adreno: %u: the GMU %s (%#x) to %s; fw_init_result %#x, gmu2host_intr_info %#x\n", step,
 		    answered ? "says no" : "does not answer", verdict, what, rd(gmu.base + GMU_CM3_FW_INIT_RESULT),
@@ -2810,6 +2818,38 @@ hfi_send(const char *what, uint32_t id, uint32_t *message, uint32_t words)
 	}
 	printf("adreno: %u: the GMU accepts %s\n", step, what);
 	return true;
+}
+
+/*
+ * The legacy GMU's first messages (Linux a6xx_hfi_start_v1; spec 044 section 3.4, G7g): INIT (id 0: segment 0, where its
+ * debug buffer is and how big, cold boot) and FW_VERSION (id 1: the version of the protocol we speak). Nothing else, and
+ * nothing that asks for the 3D core: no boot request, no performance or bandwidth table yet.
+ */
+static bool
+hfi_start_legacy(void)
+{
+	uint32_t init[5] = { 0, 0, GMU_GEN1_DEBUG_ADDRESS, GMU_GEN1_BUFFER_SIZE, 1 };
+	uint32_t version[2] = { 0, 0x100a0000 };
+
+	if (!cx_ready() || !gmu_runs || hfi == NULL) {
+		printf("adreno: %u: needs the GMU running with its message table: step 16\n", step);
+		return false;
+	}
+	announce("send the legacy GMU its first messages: INIT (its debug buffer, cold boot), then FW_VERSION (the protocol's version); "
+	    "nothing that asks for the 3D core");
+	if (!(get(&gmu, "hfi_ctrl_status", GMU_HFI_CTRL_STATUS) & 1)) {
+		printf("adreno: %u: the GMU's message queues are not up\n", step);
+		return false;
+	}
+	get(&gpucc, "gx_gdscr", GPUCC_GX_GDSCR);
+	if (!hfi_send("INIT", 0, init, 5) || !hfi_send("FW_VERSION", 1, version, 2)) {
+		return false;
+	}
+	get(&gpucc, "gx_gdscr", GPUCC_GX_GDSCR);
+	get(&gmu, "sptprac_pwr_clk_status", GMU_SPTPRAC_PWR_CLK_STATUS);
+	get(&smmu, "sgfsr", SMMU_SGFSR);
+	printf("adreno: %u: THE LEGACY GMU ANSWERS ITS FIRST MESSAGES: INIT and FW_VERSION accepted\n", step);
+	return !space_faulted(&gmu_space);
 }
 
 /*
@@ -2863,6 +2903,9 @@ step_core_power(void)
 	uint16_t gfx[16], cx[16], mx[16];
 	unsigned gfx_levels, cx_levels, mx_levels;
 
+	if (GEN1) {
+		return hfi_start_legacy();      /* (G7g: the legacy GMU's step 17: its first messages; the 3D core's power is G8) */
+	}
 	if (gpu_profile == NULL) {
 		return false;           /* (the driver does not start without one: hakios_adreno_init) */
 	}
