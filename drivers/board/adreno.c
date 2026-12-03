@@ -2092,6 +2092,7 @@ static bool gmu_pdc_legacy(void);
 static bool gmu_start_legacy(void);
 static void gmu_force_off_legacy(void);
 static bool gbif_probe_legacy(void);
+static bool core_space_legacy(void);
 
 /*
  * Everything the vendor's driver writes before it lets the processor go (a6xx_gmu_register_config,
@@ -3259,6 +3260,65 @@ put64(struct block *b, const char *name, uint32_t offset, uint64_t value)
 	put(b, name, offset + 4, (uint32_t)(value >> 32));
 }
 
+extern boolean_t pmap_valid_page(ppnum_t pn);   /* osfmk/arm/pmap/pmap.h */
+
+/*
+ * The 3D core's memory and its SMMU context on a legacy GMU (spec 045 section 3.4, G8c): the ring, the microcode (a copy of
+ * the file after its first word, read-only for the core) and a scratch page, in the GPU's address space; SMMU context 0
+ * and stream 0 (mask 0) sent through them, as G7c did for the GMU's context 1. Nothing here powers the 3D core or asks
+ * it anything. Also: the memory TrustZone will load the zap shader to (board data zap-memory) is only LOOKED AT: no
+ * access to it, and whether XNU manages its page is printed.
+ */
+static bool
+core_space_legacy(void)
+{
+	const uint8_t *microcode;
+	uint64_t size = 0, zap = gpu_profile->zap_memory;
+
+	if (!cx_ready()) {
+		return false;
+	}
+	if (zap == 0) {
+		printf("adreno: %u: the board data has no zap-memory\n", step);
+	} else {
+		/* (a page of this kernel is 16 KB, the region only 4 KB aligned: the pages that hold it, whole) */
+		uint64_t first = zap & ~(uint64_t)(PAGE_SIZE - 1), last = (zap + 0x2000 - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+		bool managed = false;
+
+		for (uint64_t page = first; page <= last; page += PAGE_SIZE) {
+			managed |= pmap_valid_page((ppnum_t)(page >> PAGE_SHIFT)) != 0;
+		}
+		printf("adreno: %u: the zap shader's memory %#llx..%#llx is in %#llx..%#llx of pages of this kernel: %s\n", step, zap,
+		    zap + 0x1fff, first, last + PAGE_SIZE - 1, managed ? "XNU MANAGES THEM: TrustZone must not be given them"
+		    : "XNU does not manage them (outside its memory): it can be given to TrustZone");
+	}
+	announce("make the 3D core's memory: its ring, its microcode (fw-gpu/a630_sqe.fw), a page to try writing to; then give the "
+	    "SMMU's context 0 these tables and send the 3D core's requests (stream 0, mask 0) through it");
+	microcode = image_file(gpu_profile->firmware_directory, FW_SQE, &size);
+	if (microcode == NULL || size < 8 || size > 0x40000 ||
+	    !block_new(&core_space, &core_ring, CORE_RING_ADDRESS, CORE_RING_SIZE, PTE_CORE) ||
+	    !block_new(&core_space, &core_sqe, CORE_SQE_ADDRESS, (uint32_t)size - 4, PTE_CORE | PTE_READ_ONLY) ||
+	    !block_new(&core_space, &core_scratch, CORE_SCRATCH_ADDRESS, 4096, PTE_CORE)) {
+		return false;
+	}
+	memcpy((void *)core_sqe.memory, microcode + 4, size - 4);       /* the file's first word is not microcode */
+	to_memory(core_sqe.memory, core_sqe.size);
+	if (!smmu_layout()) {
+		return false;
+	}
+	core_space_is_on = true;        /* whatever of it has been written by the time something fails is taken back */
+	if (!space_on(&core_space, CORE_MATCH, CORE_STREAM)) {
+		return false;
+	}
+	get(&smmu, "sgfsr", SMMU_SGFSR);
+	if (space_faulted(&core_space)) {
+		return false;
+	}
+	printf("adreno: %u: THE 3D CORE'S SMMU CONTEXT IS SET UP: ring %#x, microcode %#x (%llu bytes), scratch %#x, stream 0 through "
+	    "context 0; nothing runs\n", step, CORE_RING_ADDRESS, CORE_SQE_ADDRESS, size - 4, CORE_SCRATCH_ADDRESS);
+	return true;
+}
+
 static bool
 step_core_space(void)
 {
@@ -3268,7 +3328,7 @@ step_core_space(void)
 	uint64_t kernels;
 
 	if (GEN1) {
-		return gbif_probe_legacy();     /* (G8b: the legacy GMU's step 18 is, so far, the first look at the bus interface) */
+		return gbif_probe_legacy() && core_space_legacy();      /* (G8b: the first look at the bus interface; G8c: the 3D core's memory and SMMU context) */
 	}
 	if (!cx_ready() || !core_is_on) {
 		return false;

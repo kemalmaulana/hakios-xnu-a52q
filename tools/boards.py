@@ -164,7 +164,7 @@ BOARD_SCHEMA = {
              'charge_counter_divisor': (int, False)},
     'gpu': {'model': (str, True), 'chip_id': (int, True), 'firmware': (str, True), 'gmem_kb': (int, True),
             'primitive_fifo': (int, True), 'hang_cycles': (int, True), 'uche_cmdq_config': (int, False),
-            'speed_fuse': (int, True), 'gaming_fuse': (int, False), 'highest_bank_bit': (int, True),
+            'speed_fuse': (int, True), 'gaming_fuse': (int, False), 'zap_memory': (int, False), 'highest_bank_bit': (int, True),
             'gcc_debug_gpucc': (int, True), 'zap_must_authenticate': (bool, False),
             'speeds_khz': ([int], True), 'speed_levels': ([int], True), 'default_speed': (int, True),
             'alt_model': (str, False), 'alt_bins': ([int], False),
@@ -836,6 +836,8 @@ def load(problems=None):
             for key in ('speed_fuse', 'gaming_fuse'):
                 if key in gpu and gpu[key] + 0x4001 >= 0x7000:
                     problems.add(f'{rel} [gpu]', f'{key}: adreno.c reads qfprom + 0x4000 + {key} in a 0x7000 map: at most 0x2ffe')
+            if gpu.get('zap_memory', 0) and (gpu['zap_memory'] % 0x1000 or gpu['zap_memory'] >= 0x100000000):
+                problems.add(f'{rel} [gpu]', 'zap_memory: a physical address below 4 GiB, 4096-aligned (0: the family\'s default)')
             for key in ('sqe_file', 'gmu_file', 'zap_mdt'):
                 if key in gpu and not re.fullmatch(r'[A-Za-z0-9._-]+', gpu[key]):
                     problems.add(f'{rel} [gpu]', f'{key}: the name of a file of the small image, without slashes')
@@ -1235,7 +1237,7 @@ def table_text(socs, boards):
                 f'\t\t\t.primitive_fifo = {gpu["primitive_fifo"]:#010x}, .hang_cycles = {gpu["hang_cycles"]:#x}, '
                 f'.uche_cmdq_config = {gpu.get("uche_cmdq_config", 0):#x},',
                 f'\t\t\t.speed_fuse = {gpu["speed_fuse"]:#x}, .gaming_fuse = {gpu.get("gaming_fuse", 0):#x}, '
-                f'.highest_bank_bit = {gpu["highest_bank_bit"]},',
+                f'.highest_bank_bit = {gpu["highest_bank_bit"]}, .zap_memory = {gpu.get("zap_memory", 0):#x},',
                 f'\t\t\t.gcc_debug_gpucc = {gpu["gcc_debug_gpucc"]:#x}, '
                 f'.zap_must_authenticate = {int(gpu.get("zap_must_authenticate", False))},',
                 f'\t\t\t.sqe_file = {c_string(gpu.get("sqe_file", "a660_sqe.fw"))}, .gmu_file = {c_string(gpu.get("gmu_file", "a660_gmu.bin"))}, '

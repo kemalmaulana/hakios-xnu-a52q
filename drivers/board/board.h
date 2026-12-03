@@ -154,6 +154,7 @@ struct hakios_board {
 		uint32_t chip_id, gmem_bytes;
 		uint32_t primitive_fifo, hang_cycles, uche_cmdq_config;         /* register values; 0: left alone */
 		uint32_t speed_fuse, gaming_fuse;       /* where in the fuses the speed and gaming bins are */
+		uint32_t zap_memory;                    /* the physical address TrustZone loads the zap shader to (0: the family's default) */
 		uint32_t highest_bank_bit;
 		uint32_t gcc_debug_gpucc;       /* the GPU clock controller's place in GCC's debug multiplexer */
 		uint8_t zap_must_authenticate;  /* stop when TrustZone does not confirm the zap shader */
