@@ -55,6 +55,7 @@
 #include "src/run.c"              /* the kernel loaded, given its device tree and boot arguments, and run */
 #include "src/usb.c"              /* the USB command channel: a small server of the fastboot protocol */
 #include "src/dsu_write.c"        /* the system image written through its extents, and nowhere else */
+#include "src/dsu_install.c"      /* the install of the DSU image into userdata and the metadata block ("oem install") */
 #include "src/dsu.c"              /* the Darwin system image as an Android DSU image ("oem dsu") */
 #include "src/download.c"         /* where a download over USB goes, and how much of it fits */
 #include "src/commands.c"         /* the commands taken over USB */

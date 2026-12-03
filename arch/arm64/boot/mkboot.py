@@ -55,10 +55,13 @@ def uefi_board(name):
     return name, found[name]
 
 
-def boot_image(kernel, header_version):
-    """An Android boot image, version 0, 1 or 2, of a kernel and the placeholder ramdisk."""
+def boot_image(kernel, header_version, dtb=b'', page=PAGE, base=BASE):
+    """An Android boot image, version 0, 1 or 2, of a kernel, the placeholder ramdisk and (version 2) a device tree
+    section after them: the layout the phone's own boot image has (page size, DTB section)."""
     if header_version not in (0, 1, 2):
         raise SystemExit(f'mkboot.py: boot image header version {header_version}: only 0, 1 and 2 are made here')
+    if header_version < 2:
+        dtb = b''
     sha = hashlib.sha1()
     for part in (kernel, RAMDISK, b''):                   # kernel, ramdisk, second stage
         sha.update(part)
@@ -66,19 +69,23 @@ def boot_image(kernel, header_version):
     if header_version >= 1:
         sha.update(struct.pack('<I', 0))                  # recovery DTBO
     if header_version >= 2:
-        sha.update(struct.pack('<I', 0))                  # DTB
-    header = struct.pack('<8s10I16s512s32s1024s', b'ANDROID!', len(kernel), BASE + KERNEL_OFFSET,
-                         len(RAMDISK), BASE + RAMDISK_OFFSET, 0, 0, BASE + TAGS_OFFSET,
-                         PAGE, header_version, 0, b'', b'', sha.digest(), b'')
+        sha.update(dtb)
+        sha.update(struct.pack('<I', len(dtb)))           # DTB
+    header = struct.pack('<8s10I16s512s32s1024s', b'ANDROID!', len(kernel), base + KERNEL_OFFSET,
+                         len(RAMDISK), base + RAMDISK_OFFSET, 0, 0, base + TAGS_OFFSET,
+                         page, header_version, 0, b'', b'', sha.digest(), b'')
     if header_version >= 1:
         size = len(header) + 16 + (12 if header_version >= 2 else 0)
         header += struct.pack('<IQI', 0, 0, size)
     if header_version >= 2:
-        header += struct.pack('<IQ', 0, BASE + DTB_OFFSET)
+        header += struct.pack('<IQ', len(dtb), base + DTB_OFFSET)
 
-    def page(data):
-        return data + b'\0' * (-len(data) % PAGE)
-    return page(header) + page(kernel) + page(RAMDISK)
+    def pad(data):
+        return data + b'\0' * (-len(data) % page)
+    out = pad(header) + pad(kernel) + pad(RAMDISK)
+    if header_version >= 2:
+        out += pad(dtb)
+    return out
 
 
 def pack(shim, image, dtb, payload, uefi):
@@ -101,7 +108,13 @@ def pack(shim, image, dtb, payload, uefi):
                          f'it. Send big images over USB instead (bench ramdisk)')
     blob = shim + image + payload
     blob += b'\0' * (-len(blob) % 16)
-    return boot_image(gzip.compress(blob, 6, mtime=0) + dtb, uefi.get('header_version', 1))
+    version = uefi.get('header_version', 1)
+    page = uefi.get('page_size', PAGE)
+    base = uefi.get('load_base', BASE)
+    if version >= 2:
+        # the device tree is its own section of the boot image, as the phone's boot image has it
+        return boot_image(gzip.compress(blob, 6, mtime=0), version, dtb, page, base)
+    return boot_image(gzip.compress(blob, 6, mtime=0) + dtb, version, b'', page, base)
 
 
 def main():

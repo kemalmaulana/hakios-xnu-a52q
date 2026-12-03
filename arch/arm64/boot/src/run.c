@@ -80,7 +80,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	uint64_t slide = phys_base - KERNEL_VIRT_BASE; /* pa = va + slide */
 	uint64_t kern_lo = vm_lo + slide, kern_hi = (vm_hi + slide + PAGE_SIZE_MAX - 1) & ~(PAGE_SIZE_MAX - 1);
 	/* The ramdisk must sit inside the kernel's static mapping, i.e. below topOfKernelData. */
-	uint64_t rd_pa = kern_hi;
+	/* (2 MB aligned: the kernel's static mapping is in 2 MB blocks, and a ramdisk starting in the middle of one is not mapped) */
+	uint64_t rd_pa = (kern_hi + 0x1fffffULL) & ~0x1fffffULL;
 	uint64_t rd_size = (pi.ramdisk_size + PAGE_SIZE_MAX - 1) & ~(PAGE_SIZE_MAX - 1);
 	int rd_resident = 0;
 	/* A resident image next to a payload ramdisk: two disks (which is which is decided where the device tree is written). */
@@ -154,6 +155,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	int torch_requested = 0;
 	/* "cam=5" there too: the phone's wide camera is Darwin's (bsd/dev/board/camera.c) */
 	int camera_requested = 0;
+	/* "devfused=1" there too: the device tree says the board is dev-fused and undemoted (the property block below) */
+	int devfused_requested = 0;
 	/* (the loader stays for run after run: what the last run's arguments said must not hold for this one) */
 	gamut_p3 = 0;
 	/* a run that does not ask for writes does not get them, whatever an earlier run of this
@@ -172,6 +175,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		torch_requested |= starts_with(c, "torch=") && (c == pi.cmdline || c[-1] == ' ') && c[6] >= '1' && c[6] <= '9';
 		camera_requested |= starts_with(c, "cam=5") && (c == pi.cmdline || c[-1] == ' ') && (c[5] == 0 || c[5] == ' ');
 		gamut_p3 |= starts_with(c, "gamut=p3") && (c == pi.cmdline || c[-1] == ' ');
+		devfused_requested |= starts_with(c, "devfused=1") && (c == pi.cmdline || c[-1] == ' ') &&
+		    (c[10] == 0 || c[10] == ' ');
 		if (starts_with(c, "ufs=") && (c == pi.cmdline || c[-1] == ' ') && c[4] >= '1' && c[4] <= '2' &&
 		    (c[5] == 0 || c[5] == ' ')) {
 			ufs_requested = c[4] - '0';
@@ -466,10 +471,20 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	dt_prop(&w, "boot-manifest-hash", unit.manifest_hash, sizeof(unit.manifest_hash));
 	dt_prop(&w, "software-behavior", no_behavior, sizeof(no_behavior));
 	dt_prop_str(&w, "firmware-version", "iBoot-8422.100.650");
-	dt_prop_u32(&w, "certificate-production-status", 1);
+	/*
+	 * devfused=1 (opt-in): the security status of a dev-fused, undemoted board, tuple (0,0,1,1) as Bergamota's
+	 * mkadt.py writes it; MobileActivation then reports Activated. Without it the values are the ones above.
+	 */
+	if (devfused_requested) {
+		print("devfused=1: device tree says dev-fused and undemoted (production status 0, effective-security-mode-sep 1)\n");
+	}
+	dt_prop_u32(&w, "certificate-production-status", devfused_requested ? 0 : 1);
 	dt_prop_u32(&w, "certificate-security-mode", 1);
-	dt_prop_u32(&w, "effective-production-status-ap", 1);
+	dt_prop_u32(&w, "effective-production-status-ap", devfused_requested ? 0 : 1);
 	dt_prop_u32(&w, "effective-security-mode-ap", 1);
+	if (devfused_requested) {
+		dt_prop_u32(&w, "effective-security-mode-sep", 1);
+	}
 	dt_prop_u32(&w, "secure-boot", 1);
 	/*
 	 * The digest the boot chain uses and the security domain it is fused for, as iBoot reports them for the iPhone
@@ -618,6 +633,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		print("\n");
 	}
 
+	print("cpus node for the kernel: %d cpu(s), first %x\n", cpu_count, (unsigned)cpu_mpidr[0]);
 	dt_begin(&w, "cpus");
 	for (int i = 0; i < cpu_count; i++) {
 		char name[5] = { 'c', 'p', 'u', (char)('0' + i), 0 };
@@ -697,6 +713,13 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	print("cmdline: %s\n", ba->commandLine);
 	if (kernel_mpidr != this_mpidr) {
 		print("the kernel will run on core %x (this is core %x)\n", kernel_mpidr, this_mpidr);
+	}
+	/* The kernel keeps its log in its own memory, which keeps what an earlier run wrote: clear the counters, so this
+	 * run's log starts empty and what the loader reads back is this run's (a run that stalls early shows nothing new). */
+	if (kernel_live != NULL) {
+		*(volatile uint32_t *)(uintptr_t)(kernel_live->log_len + slide) = 0;
+		*(volatile uint32_t *)(uintptr_t)(kernel_live->log_ring_at + slide) = 0;
+		*(volatile uint8_t *)(uintptr_t)(kernel_live->log_wrapped + slide) = 0;
 	}
 	print("jumping to %x\n", entry_va + slide);
 	flush_log();

@@ -1,4 +1,8 @@
 /* Part of the loader (included by loader.c, not compiled alone): the kernel on another core: started through the firmware's power interface, watched. */
+/* usb.c, included after this file: the USB controller let go of for the kernel, and its return (spec 038) */
+static int usb_given;
+static void usb_take_back(void);
+
 /* For the record: how much the kernel on the other core has logged so far, and the end of it. */
 static void
 note_kernel_progress(const struct kernel_live *live, uint64_t slide, uint64_t seconds)
@@ -212,5 +216,12 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 	flush_dcache((uint64_t)(uintptr_t)&other_cpu_probe_autia, (uint64_t)(uintptr_t)&other_cpu_probe_autia + 8);
 	print("pac: CORE200-PROBEv6 pacib_zero=%x pacib_real=%x pacia_zero=%x (fault lr 1aac2370073e3604)\n",
 	    other_cpu_probe_key0, other_cpu_probe_key1, other_cpu_probe_autia);
+	/*
+	 * A kernel that still holds the controller at the end of the run must not leave fastboot dead (spec 038):
+	 * the controller goes back to UEFI's driver here, whether the kernel returned, hung, or never arrived.
+	 */
+	if (usb_given) {
+		usb_take_back();
+	}
 	return status;
 }
