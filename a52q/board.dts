@@ -68,6 +68,7 @@
 		sqe-file = "a630_sqe.fw"; gmu-file = "a618_gmu.bin"; zap-mdt = "a615_zap.mdt"; // G7: a618 or a630 GMU image
 		primitive-fifo = <0x00180000>; hang-cycles = <0x1fffff>; highest-bank-bit = <14>;
 		speed-fuse = <0x1d2>;           // sc7180.dtsi gpu-speed-bin@1d2 in efuse@784000
+		zap-memory = <0x93b15000>;         // the stock tree's reserved gpu_region@93b15000 (0x2000 bytes, no-map): where TrustZone loads a615_zap
 		gcc-debug-gpucc = <0x144>;
 		zap-must-authenticate;
 		speeds-khz = <267000 355000 430000>; speed-levels = <64 128 192>; default-speed = <1>; // LOW_SVS, SVS, SVS_L1
