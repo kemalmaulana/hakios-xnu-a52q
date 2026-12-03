@@ -122,7 +122,7 @@ static const struct adreno_board_profile *gpu_profile;
 #define FW_ZAP_MDT              (gpu_profile ? gpu_profile->zap_mdt : "a660_zap.mdt")
 
 static uint32_t last_step, skip_steps, pause_ms = 2200, fine, watch_seconds = 20;
-#define ADRENO_GEN1_LAST_STEP 14 /* raised by each stage of spec 034 section 3: G2 (step 3, reads) 2 to 3; G3a (step 4, CX switch) 3 to 4; G3b (step 5, clocks) 4 to 5; G4 (steps 6-9, reads of the GMU, RSCC and SMMU) 5 to 9; G5 (step 10, two words of the GMU's data memory) 9 to 10; G6a (step 11, TrustZone is asked which calls exist) 10 to 11; G6 (step 12, the zap shader's signature to TrustZone) 11 to 12; G7a (steps 13-14: the legacy GMU's raw firmware into its code and data memory, no GMU memory or SMMU yet; spec 044) 12 to 14 */
+#define ADRENO_GEN1_LAST_STEP 15 /* raised by each stage of spec 034 section 3: G2 (step 3, reads) 2 to 3; G3a (step 4, CX switch) 3 to 4; G3b (step 5, clocks) 4 to 5; G4 (steps 6-9, reads of the GMU, RSCC and SMMU) 5 to 9; G5 (step 10, two words of the GMU's data memory) 9 to 10; G6a (step 11, TrustZone is asked which calls exist) 10 to 11; G6 (step 12, the zap shader's signature to TrustZone) 11 to 12; G7a (steps 13-14: the legacy GMU's raw firmware into its code and data memory, no GMU memory or SMMU yet; spec 044) 12 to 14; G7b (step 15 on a legacy GMU: only the RSCC program is written, the processor stays in reset; spec 044) 14 to 15 */
 static uint32_t step;                   /* the one being performed */
 static uint32_t speed_bin;              /* which of the GPUs of this kind the fuses say this is (step 2) */
 static uint32_t newest_step;            /* the highest one asked for: the one that has not been seen to work */
@@ -1065,6 +1065,7 @@ static struct block rscc = { "rscc", 0, 0x2000 };                       /* soc: 
 #define RSCC_PDC_SLAVE_ID_DRV0  (4 * 0x00b)
 #define RSCC_SEQ_BUSY_DRV0      (4 * 0x101)
 #define RSCC_SEQ_MEM_0_DRV0     (4 * 0x180)
+#define RSCC_PROGRAM_0          (GEN1 ? 0xa7a506a0u : 0xeaaae5a0u)     /* the first word of the RSCC's program: the legacy GMU's, the A650 family's */
 #define RSCC_TCS0_DRV0_STATUS   (4 * 0x346)
 #define RSCC_ASLEEP             (1u << 16)      /* of rsc_status0: handed over to the always-on sequencer */
 #define RSCC_DRV_CONFIG         0x00c
@@ -2019,6 +2020,8 @@ struct hfi_table {
 
 static volatile struct hfi_table *hfi;  /* the uncached view */
 
+static bool gmu_rscc_legacy(void);
+
 /*
  * Everything the vendor's driver writes before it lets the processor go (a6xx_gmu_register_config,
  * a6xx_gmu_power_config), in its order; then out of reset (a6xx_gmu_device_start).
@@ -2029,6 +2032,9 @@ step_gmu_start(void)
 	static const uint8_t priority[HFI_QUEUES] = { 10, 10, 40 };
 	uint32_t result = 0;
 
+	if (GEN1) {
+		return gmu_rscc_legacy();       /* (G7b: the legacy GMU's step 15 is its RSCC program, nothing else yet) */
+	}
 	if (!cx_ready() || !gmu_space_is_on) {
 		return false;
 	}
@@ -2128,6 +2134,60 @@ static struct block pdc = { "pdc", 0, 0x10000 };        /* soc: adreno { } pdc (
 #define RSCC_HIDDEN_TCS_CMD0_ADDR (4 * 0x00d)
 #define RSCC_HIDDEN_TCS_CMD0_DATA (4 * 0x00e)
 #define RSCC_OVERRIDE_START_ADDR (4 * 0x100)
+
+/*
+ * The legacy GMU's RSCC program and the words around it (Linux a6xx_gmu_rpmh_init, the non-A650 branch; the vendor's
+ * driver has the same words): written while the processor is held in reset, inside the GMU block (the RSCC is at the
+ * GMU's + 0x23000). No handshake with the sequencer, no PDC, nothing else (spec 044, G7b).
+ */
+static bool
+gmu_rscc_legacy(void)
+{
+	static const uint32_t program[5] = { 0xa7a506a0, 0xa1e6a6e7, 0xa2e081e1, 0xe9a982e2, 0x0020e8a8 };
+	uint32_t wrong = 0;
+
+	if (!cx_ready()) {
+		return false;
+	}
+	announce("give the legacy GMU's RPMh channel its sleep and wake program (rscc: the words only; no handshake, "
+	    "no pdc); its processor stays in reset");
+	if (get(&gmu, "cm3_sysreset", GMU_CM3_SYSRESET) != 1) {
+		printf("adreno: %u: the GMU's processor is not held in reset: not programming its RPMh channel\n", step);
+		return false;
+	}
+	put(&rscc, "rsc_status0_drv0", RSCC_RSC_STATUS0_DRV0, 1u << 24);
+	put(&rscc, "pdc_slave_id_drv0", RSCC_PDC_SLAVE_ID_DRV0, 1);
+	put(&rscc, "hidden_tcs_cmd0_data", RSCC_HIDDEN_TCS_CMD0_DATA, 0);
+	put(&rscc, "hidden_tcs_cmd0_addr", RSCC_HIDDEN_TCS_CMD0_ADDR, 0);
+	put(&rscc, "hidden_tcs_cmd1_data", RSCC_HIDDEN_TCS_CMD0_DATA + 4 * 2, 0);
+	put(&rscc, "hidden_tcs_cmd1_addr", RSCC_HIDDEN_TCS_CMD0_ADDR + 4 * 2, 0);
+	put(&rscc, "hidden_tcs_cmd2_data", RSCC_HIDDEN_TCS_CMD0_DATA + 4 * 4, 0x80000000);
+	put(&rscc, "hidden_tcs_cmd2_addr", RSCC_HIDDEN_TCS_CMD0_ADDR + 4 * 4, 0);
+	put(&rscc, "override_start_addr", RSCC_OVERRIDE_START_ADDR, 0);
+	put(&rscc, "pdc_seq_start_addr", RSCC_PDC_SEQ_START_ADDR, 0x4520);
+	put(&rscc, "pdc_match_value_lo", RSCC_PDC_MATCH_VALUE_LO, 0x4510);
+	put(&rscc, "pdc_match_value_hi", RSCC_PDC_MATCH_VALUE_HI, 0x4514);
+	for (unsigned i = 0; i < 5; i++) {
+		put(&rscc, "seq_mem_drv0", RSCC_SEQ_MEM_0_DRV0 + 4 * i, program[i]);
+	}
+	for (unsigned i = 0; i < 5; i++) {
+		if (get(&rscc, "seq_mem_drv0, read back", RSCC_SEQ_MEM_0_DRV0 + 4 * i) != program[i]) {
+			wrong++;
+		}
+	}
+	if (get(&rscc, "hidden_tcs_cmd2_data, read back", RSCC_HIDDEN_TCS_CMD0_DATA + 4 * 4) != 0x80000000) {
+		wrong++;
+	}
+	get(&rscc, "rsc_status0_drv0, read back", RSCC_RSC_STATUS0_DRV0);
+	get(&rscc, "pdc_slave_id_drv0, read back", RSCC_PDC_SLAVE_ID_DRV0);
+	if (wrong) {
+		printf("adreno: %u: %u of the RSCC's words do not read back as written\n", step, wrong);
+		return false;
+	}
+	printf("adreno: %u: THE LEGACY GMU'S RSCC PROGRAM IS WRITTEN: its 5 words and the command words read back as "
+	    "written; no handshake was made, the processor stays in reset\n", step);
+	return true;
+}
 
 static bool
 step_gmu_queues(void)
@@ -3167,7 +3227,7 @@ stale_stop(void)
 	 * or failed in it, leaves CX on with them off -- and a register of a block whose clock is off hangs the bus. Then CX
 	 * alone is switched off: a GMU without its clock does not run anyway.)
 	 */
-	if (!gpucc_running(GPUCC_CX_GMU_CBCR) || !gpucc_running(GPUCC_HUB_AON_CBCR) || !ahb_running()) {
+	if (!gpucc_running(GPUCC_CX_GMU_CBCR) || (!GEN1 && !gpucc_running(GPUCC_HUB_AON_CBCR)) || !ahb_running()) {      /* (the A618 has no hub clock) */
 		printf("adreno: %u: the GMU's clocks are off: the GMU, the RSCC and the SMMU are not touched, CX alone switched off\n",
 		    step);
 		put(&gpucc, "cx_gdscr", GPUCC_CX_GDSCR, rd(gpucc.base + GPUCC_CX_GDSCR) | GDSC_SW_COLLAPSE);
@@ -3181,13 +3241,14 @@ stale_stop(void)
 	need(&rscc);
 	put(&gmu, "cm3_sysreset", GMU_CM3_SYSRESET, 1);
 	gx_off();
-	if (rd(rscc.base + RSCC_SEQ_MEM_0_DRV0) == 0xeaaae5a0 && !(rd(rscc.base + RSCC_RSC_STATUS0_DRV0) & RSCC_ASLEEP)) {
+	/* (not on the legacy GMU before spec 044's G7d: its PDC is not programmed, nothing may hand the RSC to the sequencer) */
+	if (!GEN1 && rd(rscc.base + RSCC_SEQ_MEM_0_DRV0) == RSCC_PROGRAM_0 && !(rd(rscc.base + RSCC_RSC_STATUS0_DRV0) & RSCC_ASLEEP)) {
 		put(&gmu, "rscc_control_req", GMU_RSCC_CONTROL_REQ, 1);
 		wait_for(&rscc, RSCC_RSC_STATUS0_DRV0, RSCC_ASLEEP, RSCC_ASLEEP, 100);
 		get(&rscc, "rsc_status0_drv0", RSCC_RSC_STATUS0_DRV0);
 		put(&gmu, "rscc_control_req", GMU_RSCC_CONTROL_REQ, 0);
 	}
-	if (smmu_layout()) {
+	if (!GEN1 && smmu_layout()) {      /* (not on the legacy GMU before spec 044's G7c: nothing of ours is in its SMMU yet, and its stream table is not written before) */
 		for (uint32_t match = 0; match < 3; match++) {
 			put(&smmu, "smr", SMMU_SMR(match), 0);
 			put(&smmu, "s2cr", SMMU_S2CR(match), SMMU_S2CR_FAULT);
@@ -3287,7 +3348,7 @@ gpu_block_stop(void)
 		zap_is_loaded = false;
 	}
 	/* vendor's a6xx_rscc_sleep_sequence: the GMU's votes in RPMh are dropped, by the always-on sequencer */
-	if (rsc_awake && rd(rscc.base + RSCC_SEQ_MEM_0_DRV0) == 0xeaaae5a0) {
+	if (rsc_awake && rd(rscc.base + RSCC_SEQ_MEM_0_DRV0) == RSCC_PROGRAM_0) {
 		put(&gmu, "rscc_control_req", GMU_RSCC_CONTROL_REQ, 1);
 		if (!wait_for(&rscc, RSCC_RSC_STATUS0_DRV0, RSCC_ASLEEP, RSCC_ASLEEP, 100)) {
 			printf("adreno: %u: the GMU's RPMh channel does not go to sleep\n", step);
