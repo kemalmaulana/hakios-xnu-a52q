@@ -769,6 +769,170 @@ hakios_cpufreq_quiesce(void)
 	llcc_quiesce();
 }
 
+/*
+ * ---- the OSM's tables, read, and the gold group raised (boot arguments below): spec 016/032 --------------------------
+ *
+ * The a52q's cores are clocked by the OSM's firmware (stock tree: qcom,cpucc@18321000, "qcom,clk-cpu-osm-atoll"), whose
+ * registers Linux's qcom-cpufreq-hw.c reads as qcom_soc_data: enable +0x0, DCVS control +0xbc, the frequency table
+ * +0x110 and the voltage table +0x114, a row every 32 bytes, at most 40 rows (LUT_SRC [31:30]: 0 the alternate 300 MHz,
+ * else L_VAL [7:0] x 19.2 MHz; LUT_CORE_COUNT [18:16], 1 = a turbo row; LUT_VOLT [11:0] in mV; the table ends where a
+ * frequency repeats), the limits hardware's current vote +0x704 ([9:0] x 19.2 MHz) and the row wanted, PERF_STATE
+ * +0x920. The groups are the SoC file's (cpufreq { domains, domain-cores }): 0 silver (cores 0-5), 1 gold (6-7). Their
+ * blocks are inside the UEFI's own map ("APSS_ACTPM_WRAP" 0x18300000 + 0xB0000, a52qPkg MemoryMapLib.c): mapped by their
+ * 16 KB blocks once, never unmapped. The LMh blocks (0x18358800, 0x18350800) are not read: no read-only register of
+ * theirs is known from a source here.
+ *
+ * By default (no boot argument), on a board whose SoC file has an OSM cpufreq { } (the a52q): both tables are read
+ * and checked, and both groups are raised to their top row that is not turbo, the gold group first and then the silver
+ * one -- measured on the phone, gold 652 -> 2303 MHz and silver 1516 -> 1803 MHz, lasting, no reset (spec 016/032). The
+ * boot arguments read in hakios_osm_init() turn it off, make it read only, or (osm_domains=gold) limit the raise to the
+ * gold group. A
+ * board without such a section: nothing at all.
+ */
+#define OSM_ROWS                40
+#define OSM_GROUPS              2
+#define OSM_GOLD                1
+
+static struct osm_group {
+	const char *name;
+	uint32_t phys, max_mhz;
+	vm_offset_t base;
+	bool sane;
+	uint32_t rows, top;             /* rows before the table's end; the highest row that is not a turbo row */
+	uint32_t top_mhz, top_mv;
+} osm[OSM_GROUPS] = {
+	{ "silver", 0, 2000, 0, false, 0, 0, 0, 0 },
+	{ "gold", 0, 2500, 0, false, 0, 0, 0, 0 },
+};
+
+static uint32_t
+osm_mhz(uint32_t word)
+{
+	return (word >> 30) ? (word & 0xff) * 192 / 10 : CPUFREQ_HW_ALTERNATE_KHZ / 1000;
+}
+
+static void
+osm_dump_group(struct osm_group *g, bool all_rows)
+{
+	uint32_t f_of[OSM_ROWS], v_of[OSM_ROWS];
+	uint64_t block = g->phys & ~0x3fffULL;
+	uint32_t prev_mhz = 0, ok_rows = 0, enable, dcvs, vote, perf;
+	bool monotonic = true, volts_ok = true;
+
+	tell("osm: step: %s group at %#x: mapping its 16 KB block %#llx (inside the UEFI's APSS_ACTPM_WRAP); reading only\n",
+	    g->name, g->phys, block);
+	g->base = ml_io_map((vm_offset_t)block, 0x4000);
+	if (g->base == 0) {
+		tell("osm: %s: could not be mapped\n", g->name);
+		return;
+	}
+	g->base += (vm_offset_t)(g->phys - block);
+	tell("osm: step: %s: reading enable (+0x0), DCVS control (+0xbc), the limits' current vote (+0x704), PERF_STATE (+0x920)\n",
+	    g->name);
+	enable = rd(g->base + 0x0);
+	dcvs = rd(g->base + 0xbc);
+	vote = rd(g->base + 0x704);
+	perf = rd(g->base + 0x920);
+	tell("osm: %s: enable %#x (hardware in charge: %s), DCVS control %#x, limits allow %u MHz (vote %#x), PERF_STATE row %u\n",
+	    g->name, enable, (enable & 1) ? "yes" : "NO", dcvs, (vote & 0x3ff) * 192 / 10, vote, perf);
+	tell("osm: step: %s: reading the table, rows 0..%u (frequency +0x110 and voltage +0x114, 32 bytes a row)%s\n", g->name,
+	    OSM_ROWS - 1, all_rows ? "" : "; said: the first, the last and the row in force (osm_dump=1: every row)");
+	g->rows = 0;
+	for (uint32_t row = 0; row < OSM_ROWS; row++) {
+		f_of[row] = rd(g->base + 0x110 + 32 * row);
+		v_of[row] = rd(g->base + 0x114 + 32 * row);
+	}
+	for (uint32_t row = 0; row < OSM_ROWS; row++) {
+		uint32_t f = f_of[row], v = v_of[row];
+		uint32_t mhz = osm_mhz(f), mv = v & 0xfff, cores = (f >> 16) & 7;
+
+		if (row > 0 && mhz == prev_mhz) {
+			tell("osm: %s: row %u repeats %u MHz: the table ends (%u rows)\n", g->name, row, mhz, row);
+			break;
+		}
+		g->rows = row + 1;
+		/* (every row with osm_dump=1; else the first, the last and the one in force) */
+		if (all_rows || row == 0 || row == perf || row + 1 == OSM_ROWS || osm_mhz(f_of[row + 1]) == mhz) {
+			tell("osm: %s: row %2u: %4u MHz, %4u mV, source %u, L %u, cores %u%s%s\n", g->name, row, mhz, mv, f >> 30,
+			    f & 0xff, cores, cores == 1 ? " (turbo)" : "", row == perf ? "  <- PERF_STATE now" : "");
+		}
+		if (row > 0 && mhz <= prev_mhz) {
+			monotonic = false;
+		}
+		if (mv < 400 || mv > 1100) {
+			volts_ok = false;
+		}
+		if (cores != 1) {
+			g->top = row;
+			g->top_mhz = mhz;
+			g->top_mv = mv;
+			ok_rows++;
+		}
+		prev_mhz = mhz;
+	}
+	g->sane = (enable & 1) && monotonic && volts_ok && ok_rows >= 2 && g->top_mhz <= g->max_mhz && perf < g->rows;
+	tell("osm: %s: %u rows; the top row that is not turbo: %u, %u MHz at %u mV; the table %s (rising %s, voltages 400-1100 mV "
+	    "%s, top <= %u MHz %s, hardware in charge %s)\n", g->name, g->rows, g->top, g->top_mhz, g->top_mv,
+	    g->sane ? "looks sane" : "is NOT taken as sane", monotonic ? "yes" : "NO", volts_ok ? "yes" : "NO", g->max_mhz,
+	    g->top_mhz <= g->max_mhz ? "yes" : "NO", (enable & 1) ? "yes" : "NO");
+}
+
+/* one group's PERF_STATE to its top row that is not turbo, said first, read back 50 ms on */
+static void
+osm_raise(struct osm_group *g)
+{
+	uint32_t was;
+
+	if (!g->sane || g->base == 0) {
+		tell("osm: %s: the table was not taken as sane: nothing written\n", g->name);
+		return;
+	}
+	was = rd(g->base + 0x920);
+	tell("osm: step: %s: write PERF_STATE (%#x + 0x920) <- %u (was %u): %u MHz at %u mV\n", g->name, g->phys, g->top, was,
+	    g->top_mhz, g->top_mv);
+	wr(g->base + 0x920, g->top);
+	delay_for_interval(50, NSEC_PER_MSEC);
+	tell("osm: %s: 50 ms on: PERF_STATE reads %u, the limits allow %u MHz (vote %#x)\n", g->name, rd(g->base + 0x920),
+	    (rd(g->base + 0x704) & 0x3ff) * 192 / 10, rd(g->base + 0x704));
+}
+
+void
+hakios_osm_init(void)
+{
+	const struct hakios_board *b = hakios_board();
+	uint32_t on = 1, dump = 0, write = 1;
+	char which[8] = "all";
+
+	if (b == NULL || b->cpufreq.block != HAKIOS_CPUFREQ_OSM || b->cpufreq.domains[0] == 0 || b->cpufreq.domains[1] == 0) {
+		return;                 /* (no OSM cpufreq { } with two groups: nothing here, said or done) */
+	}
+	/* Boot-arg osm=0: on a board with an OSM cpufreq { } (the a52q), the OSM's tables are not read and nothing is written; by default (1) they are read and checked and both groups are raised to their top row that is not turbo */
+	PE_parse_boot_argn("osm", &on, sizeof(on));
+	/* Boot-arg osm_dump=1: every row of the OSM's tables is said (by default only the first, the last and the one in force): MHz and mV, the row in force, the limits' vote, and whether the table looks sane */
+	PE_parse_boot_argn("osm_dump", &dump, sizeof(dump));
+	/* Boot-arg osm_write=0: the OSM's tables are read and checked only, nothing written; 1 (the default) raises both groups (osm_domains) to their top row that is not turbo once each table reads sane, the write said first and read back 50 ms later */
+	PE_parse_boot_argn("osm_write", &write, sizeof(write));
+	/* Boot-arg osm_domains=all (the default) or gold: which groups of cores the OSM write raises; all raises the gold group and then the silver group, gold keeps the silver group as the firmware set it */
+	(void)PE_parse_boot_arg_str("osm_domains", which, sizeof(which));
+	if (on == 0) {
+		tell("osm: osm=0: the cores' clocks are left as the firmware set them (nothing read, nothing written)\n");
+		return;
+	}
+	for (unsigned i = 0; i < OSM_GROUPS; i++) {
+		osm[i].phys = b->cpufreq.domains[i];
+		osm_dump_group(&osm[i], dump == 1);
+	}
+	if (write == 0) {
+		tell("osm: osm_write=0: dump done, nothing written\n");
+		return;
+	}
+	osm_raise(&osm[OSM_GOLD]);
+	if (strcmp(which, "all") == 0) {
+		osm_raise(&osm[0]);
+	}
+	tell("osm: done\n");
+}
+
 void
 hakios_cpufreq_init(void)
 {
