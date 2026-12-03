@@ -9,7 +9,7 @@
 
 	// Nothing yet: a feature is listed once its driver has been seen to work on this board
 	// (Documentation/porting.md goes through them in the order to try).
-	features = "haptic-coindc";
+	features = "haptic-coindc", "buttons-pmic";   // buttons-pmic: still only with buttons=1 (staged, spec 011)
 
 	// The panel: ss_dsi_panel_S6E3FC3_AMS646YD04_FHD ("ss_dsi_panel_S6E3FC3_AMS646YD04_FHD")
 	backlight {
@@ -42,10 +42,15 @@
 	};
 
 	// The keys on the PMICs, for the feature "buttons-pmic": SPMI slave << 8 | the high byte of the
-	// peripheral's registers.
+	// peripheral's registers. From the phone's tree (checked 2026-12-02, spec 011): power is pon_1
+	// (pon-type 0, KEY_POWER) and volume down pon_2 (pon-type 1, KEY_VOLUMEDOWN) of
+	// qcom,pm6150@0/qcom,power-on@800 (slave 0, 0x800); the PM6150L's power-on@800 (slave 4) has no
+	// keys. Volume up is gpio_keys/vol_up = <&pm6150l_gpios 8 ACTIVE_LOW>, pin "gpio8" with
+	// bias-pull-up in every dtbo entry: PM6150L (slave 4) GPIO8, registers 0xc000 + 7 * 0x100.
+	// The driver starts only with buttons=1 (Documentation/specs/011-buttons-spmi.md, the stages).
 	buttons {
-		pon = <0x408>;
-		pon-name = "the PM6150L's power-on block";
+		pon = <0x008>;
+		pon-name = "the PM6150's power-on block";
 		volume-up = <0x4c7>;
 		volume-up-name = "GPIO8 of the PM6150L";
 	};
@@ -55,6 +60,17 @@
 	rtc {
 		peripheral = <0x060>;
 		name = "the PM6150's RTC";
+	};
+
+	gpu {
+		model = "Adreno 618"; chip-id = <0x06010800>; gmem-kb = <512>;
+		firmware = "fw-gpu";            // small-image directory, used from G6 on
+		sqe-file = "a630_sqe.fw"; gmu-file = "a618_gmu.bin"; zap-mdt = "a615_zap.mdt"; // G7: a618 or a630 GMU image
+		primitive-fifo = <0x00180000>; hang-cycles = <0x1fffff>; highest-bank-bit = <14>;
+		speed-fuse = <0x1d2>;           // sc7180.dtsi gpu-speed-bin@1d2 in efuse@784000
+		gcc-debug-gpucc = <0x144>;
+		zap-must-authenticate;
+		speeds-khz = <267000 355000 430000>; speed-levels = <64 128 192>; default-speed = <1>; // LOW_SVS, SVS, SVS_L1
 	};
 
 	// The audio DSP, for the feature "adsp": its reserved memory is from the tree; the directory with
