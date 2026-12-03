@@ -28,7 +28,14 @@
 #include <sys/systm.h>
 #include <sys/proc.h>
 
+#include <pexpert/pexpert.h>
+
 #include "MiniDrivers.h"
+
+extern "C" void loader_log_line(const char *line);
+
+static int gAKSTrace = -1;
+static uint32_t gAKSTraceLines;
 
 enum {
 	kAKSOpenCheck           = 0x00,
@@ -45,12 +52,15 @@ enum {
 	kAKSAssertDrop          = 0x1b,
 	kAKSGetConfiguration    = 0x1f,         /* in: handle; out: DER (a big buffer, so out of line) */
 	kAKSLockDeviceNow       = 0x20,
+	kAKSStashQuery          = 0x22,         /* GUESS (experiment 1): datamigrator calls it with two scalars (0,0) and takes one scalar out; near _aks_stash_create in libaks */
 	kAKSGetExtendedState    = 0x23,         /* as kAKSGetDeviceState */
 	kAKSGeneration          = 0x28,
+	kAKSVolumeKeyOp         = 0x5d,         /* GUESS (experiment 1): datamigrator calls it with a scalar (-1) and an 18-byte structure, no output; near _aks_fv_new_kek in libaks */
 	kAKSAssertPromote       = 0x64,
 	kAKSAssertConsume       = 0x65,
 	kAKSNotifyStateSet      = 0x66,         /* "the first-unlock notification has been posted" */
 	kAKSNotifyStateIsSet    = 0x67,
+	kAKSSeSupportInRm       = 0x6b,         /* out: 1 if the Secure Enclave's support in restore mode is set (keybagd's seshat_sep_rm_init reads it) */
 	kAKSPrewarm             = 0x73,
 };
 
@@ -228,6 +238,26 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 {
 	IOReturn result = method(selector, args);
 
+	if (gAKSTrace < 0) {
+		uint32_t v = 0;
+		gAKSTrace = (PE_parse_boot_argn("aks_trace", &v, sizeof(v)) && v) ? 1 : 0;
+	}
+	if (gAKSTrace == 1 && gAKSTraceLines < 400) {
+		char procname[32] = "?";
+		uint64_t a0 = (args->scalarInput != NULL && args->scalarInputCount > 0) ? args->scalarInput[0] : 0;
+		uint64_t a1 = (args->scalarInput != NULL && args->scalarInputCount > 1) ? args->scalarInput[1] : 0;
+		uint64_t o0 = (args->scalarOutput != NULL && args->scalarOutputCount > 0) ? args->scalarOutput[0] : 0;
+		char line[200];
+
+		gAKSTraceLines++;
+		proc_selfname(procname, sizeof(procname));
+		snprintf(line, sizeof(line), "AKS: %s[%d] sel 0x%x in(%u: %llx,%llx) sin %u -> 0x%x out(%u: %llx) sout %u\n",
+		    procname, proc_selfpid(), selector, args->scalarInputCount, a0, a1, args->structureInputSize, result,
+		    args->scalarOutputCount, o0, args->structureOutputSize);
+		loader_log_line(line);
+		IOLog("%s", line);
+	}
+
 	(void) dispatch;
 	(void) target;
 	(void) reference;
@@ -339,6 +369,23 @@ AppleKeyStoreUserClient::method(uint32_t selector, IOExternalMethodArguments * a
 		}
 		out[0] = gAKSNotifyState;
 		args->scalarOutputCount = 1;
+		return kIOReturnSuccess;
+
+	case kAKSSeSupportInRm:
+		if (args->scalarOutputCount >= 1) {
+			out[0] = 0;
+			args->scalarOutputCount = 1;
+		}
+		return kIOReturnSuccess;
+
+	case kAKSStashQuery:
+		if (args->scalarOutputCount >= 1) {
+			out[0] = 0;
+			args->scalarOutputCount = 1;
+		}
+		return kIOReturnSuccess;
+
+	case kAKSVolumeKeyOp:
 		return kIOReturnSuccess;
 
 	default:
