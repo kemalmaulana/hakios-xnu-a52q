@@ -1250,10 +1250,81 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	if (!is_boot_cpu) {
  		smr_cpu_init(*processor_out);
  	}
-@@ -2465,6 +2539,22 @@ ml_interrupt_prewarm(__unused uint64_t deadline)
+@@ -2465,6 +2539,93 @@ ml_interrupt_prewarm(__unused uint64_t deadline)
  #define KERNEL_CNTKCTL_EL1   "CNTKCTL_EL1"
  #endif
  
++#if !defined(APPLE_ARM64_ARCH_FAMILY)
++/*
++ * hakios: which EL1 timer schedules the kernel, and the GIC PPI it raises. The physical non-secure
++ * timer (CNTP_*) by default, boot-arg vtimer=1 for the virtual one (CNTV_*). The interrupt is the
++ * architecture's usual one (30 physical, 27 virtual, QEMU's virt) unless boot-arg timer_intid=N
++ * says otherwise: Qualcomm's SoCs put the four timer PPIs at 16 + 1, 2, 3, 0 (sm7125's device
++ * tree: secure physical 17, non-secure physical 18, virtual 19, hypervisor 16), where 27 and 30
++ * are not the timer's. The timebase stays the virtual counter (CNTVCT_EL0): the decrementer is
++ * set through TVAL, relative to either counter, and user space reads CNTVCT too.
++ * Decided on the first use, after the boot-args are there (arm_init(): PE_init_platform() runs
++ * before fiq_context_init()).
++ */
++static int ml_timer_phys = -1;          /* -1: not decided yet */
++static uint32_t ml_timer_ppi;
++
++static inline bool
++ml_timer_is_phys(void)
++{
++	if (__improbable(ml_timer_phys < 0)) {
++		uint32_t virt = 0, intid = 0;
++
++		PE_parse_boot_argn("vtimer", &virt, sizeof(virt));
++		if (!PE_parse_boot_argn("timer_intid", &intid, sizeof(intid)) || intid < 16 || intid > 31) {
++			intid = virt ? 27 : 30;
++		}
++		ml_timer_ppi = intid;
++		ml_timer_phys = virt ? 0 : 1;
++	}
++	return ml_timer_phys != 0;
++}
++
++/* The GIC INTID of the timer the kernel schedules with (osfmk/arm64/gic_v3_irq.c) */
++uint32_t ml_timer_intid(void);
++uint32_t
++ml_timer_intid(void)
++{
++	(void)ml_timer_is_phys();
++	return ml_timer_ppi;
++}
++
++/* 1 when that is the physical timer, 0 the virtual one */
++int ml_timer_physical(void);
++int
++ml_timer_physical(void)
++{
++	return ml_timer_is_phys() ? 1 : 0;
++}
++
++/* That timer off and its interrupt masked: a core that is going away (psci_smp.c, loader_return.c) */
++void ml_timer_mask(void);
++void
++ml_timer_mask(void)
++{
++	if (ml_timer_is_phys()) {
++		__builtin_arm_wsr64("CNTP_CTL_EL0", CNTP_CTL_EL0_IMASKED);
++	}
++	__builtin_arm_wsr64("CNTV_CTL_EL0", CNTV_CTL_EL0_IMASKED);
++}
++#define KERNEL_TIMER_TVAL_WRITE(v) \
++	do { if (ml_timer_is_phys()) { __builtin_arm_wsr64("CNTP_TVAL_EL0", (v)); } \
++	     else { __builtin_arm_wsr64(KERNEL_CNTV_TVAL_EL0, (v)); } } while (0)
++#define KERNEL_TIMER_TVAL_READ()  (ml_timer_is_phys() ? __builtin_arm_rsr64("CNTP_TVAL_EL0") : \
++	                                                  __builtin_arm_rsr64(KERNEL_CNTV_TVAL_EL0))
++#define KERNEL_TIMER_CTL_READ()   (ml_timer_is_phys() ? __builtin_arm_rsr64("CNTP_CTL_EL0") : \
++	                                                  __builtin_arm_rsr64(KERNEL_CNTV_CTL_EL0))
++#else
++#define KERNEL_TIMER_TVAL_WRITE(v) __builtin_arm_wsr64(KERNEL_CNTV_TVAL_EL0, (v))
++#define KERNEL_TIMER_TVAL_READ()   __builtin_arm_rsr64(KERNEL_CNTV_TVAL_EL0)
++#define KERNEL_TIMER_CTL_READ()    __builtin_arm_rsr64(KERNEL_CNTV_CTL_EL0)
++#endif
++
 +/*
 + * hakios: the timer at 24 MHz for iOS (pexpert/arm/pe_identify_machine.c says why).  The kernel's
 + * absolute time is 5/4 of the 19.2 MHz counter -- hw + hw / 4, which is floor(5 * hw / 4) exactly
@@ -1273,7 +1344,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  /*
   * Assumes fiq, irq disabled.
   */
-@@ -2476,6 +2566,11 @@ ml_set_decrementer(uint32_t dec_value)
+@@ -2476,10 +2637,15 @@ ml_set_decrementer(uint32_t dec_value)
  	assert(ml_get_interrupts_enabled() == FALSE);
  	cdp->cpu_decrementer = dec_value;
  
@@ -1285,7 +1356,12 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	if (cdp->cpu_set_decrementer_func) {
  		cdp->cpu_set_decrementer_func(dec_value);
  	} else {
-@@ -2490,7 +2585,7 @@ ml_set_decrementer(uint32_t dec_value)
+-		__builtin_arm_wsr64(KERNEL_CNTV_TVAL_EL0, (uint64_t)dec_value);
++		KERNEL_TIMER_TVAL_WRITE((uint64_t)dec_value);
+ 	}
+ }
+ 
+@@ -2490,7 +2656,7 @@ ml_set_decrementer(uint32_t dec_value)
  static inline uint64_t
  speculative_timebase(void)
  {
@@ -1294,7 +1370,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  }
  
  /**
-@@ -2502,7 +2597,7 @@ static inline uint64_t
+@@ -2502,7 +2668,7 @@ static inline uint64_t
  nonspeculative_timebase(void)
  {
  #if   __ARM_ARCH_8_6__
@@ -1303,7 +1379,13 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  #else
  	// ISB required by ARMV7C.b section B8.1.2 & ARMv8 section D6.1.2
  	// "Reads of CNT[PV]CT[_EL0] can occur speculatively and out of order relative
-@@ -2619,6 +2714,11 @@ ml_get_decrementer(void)
+@@ -2614,18 +2780,23 @@ ml_get_decrementer(void)
+ 	} else {
+ 		uint64_t wide_val;
+ 
+-		wide_val = __builtin_arm_rsr64(KERNEL_CNTV_TVAL_EL0);
++		wide_val = KERNEL_TIMER_TVAL_READ();
+ 		dec = (uint32_t)wide_val;
  		assert(wide_val == (uint64_t)dec);
  	}
  
@@ -1315,7 +1397,15 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	return dec;
  }
  
-@@ -2677,6 +2777,12 @@ _enable_timebase_event_stream(uint32_t bit_index)
+ boolean_t
+ ml_get_timer_pending(void)
+ {
+-	uint64_t cntv_ctl = __builtin_arm_rsr64(KERNEL_CNTV_CTL_EL0);
++	uint64_t cntv_ctl = KERNEL_TIMER_CTL_READ();
+ 	return ((cntv_ctl & CNTV_CTL_EL0_ISTATUS) != 0) ? TRUE : FALSE;
+ }
+ 
+@@ -2677,6 +2848,12 @@ _enable_timebase_event_stream(uint32_t bit_index)
  
  	uint64_t cntkctl = __builtin_arm_rsr64(KERNEL_CNTKCTL_EL1);
  
@@ -1328,7 +1418,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	cntkctl |= (bit_index << CNTKCTL_EL1_EVENTI_SHIFT);
  	cntkctl |= CNTKCTL_EL1_EVNTEN;
  	cntkctl |= CNTKCTL_EL1_EVENTDIR; /* 1->0; why not? */
-@@ -2685,7 +2791,7 @@ _enable_timebase_event_stream(uint32_t bit_index)
+@@ -2685,7 +2862,7 @@ _enable_timebase_event_stream(uint32_t bit_index)
  	 * If the SOC supports it (and it isn't broken), enable
  	 * EL0 access to the timebase registers.
  	 */
@@ -1337,7 +1427,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  		cntkctl |= (CNTKCTL_EL1_PL0PCTEN | CNTKCTL_EL1_PL0VCTEN);
  	}
  
-@@ -2708,11 +2814,19 @@ _enable_virtual_timer(void)
+@@ -2708,11 +2885,25 @@ _enable_virtual_timer(void)
  	uint64_t cntvctl = CNTV_CTL_EL0_ENABLE; /* One wants to use 32 bits, but "mrs" prefers it this way */
  
  	__builtin_arm_wsr64(KERNEL_CNTV_CTL_EL0, cntvctl);
@@ -1349,15 +1439,21 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  #endif
 +#else
 +	/*
-+	 * When running at EL1 under a third-party hypervisor (e.g. Qualcomm's),
-+	 * the EL1 physical timer registers are trapped and the access faults.
-+	 * The guest only owns the virtual timer.
++	 * hakios: the physical non-secure timer unless boot-arg vtimer=1 (ml_timer_is_phys()). Its
++	 * registers reset to unknown values: CVAL is set (TVAL) by the first ml_set_decrementer(). The
++	 * virtual one is then masked, so that only one of them raises its PPI. With vtimer=1 the
++	 * physical registers are never touched (an earlier note had a Qualcomm hypervisor trap them;
++	 * sm7125's UEFI, RennellPkg's USE_PHYSICAL_TIMER, runs on them at EL1).
 +	 */
++	if (ml_timer_is_phys()) {
++		__builtin_arm_wsr64("CNTV_CTL_EL0", CNTV_CTL_EL0_IMASKED);
++		__builtin_arm_wsr64("CNTP_CTL_EL0", CNTP_CTL_EL0_ENABLE);
++	}
 +#endif
  }
  
  void
-@@ -2762,6 +2876,9 @@ wfe_timeout_configure(void)
+@@ -2762,6 +2953,9 @@ wfe_timeout_configure(void)
  		events_per_sec = USEC_PER_SEC;
  	}
  	ticks_per_sec = gPEClockFrequencyInfo.timebase_frequency_hz;
@@ -1367,7 +1463,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	ticks_per_event = ticks_per_sec / events_per_sec;
  
  	/* Bit index of next power of two greater than ticks_per_event */
-@@ -3394,6 +3511,17 @@ ml_unsafe_kernel_text_init(void)
+@@ -3394,6 +3588,17 @@ ml_unsafe_kernel_text_init(void)
  	    size == sizeof(int)) {
  		_unsafe_kernel_text_initialized = true;
  		_unsafe_kernel_text = (0 == *(const int *)value);

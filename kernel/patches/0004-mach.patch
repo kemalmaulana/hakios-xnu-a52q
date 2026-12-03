@@ -218,6 +218,752 @@ diff --git a/osfmk/ipc/mach_port.c b/osfmk/ipc/mach_port.c
  	/* Port is locked and active */
  	service_port_sblabel = label.iol_service->ispl_sblabel;
  	if (service_port_sblabel) {
+diff --git a/osfmk/kern/bsd_kern.c b/osfmk/kern/bsd_kern.c
+--- a/osfmk/kern/bsd_kern.c
++++ b/osfmk/kern/bsd_kern.c
+@@ -1112,6 +1112,742 @@ out:
+ 	return (int)(numthr * sizeof(uint64_t));
+ }
+ 
++/*
++ * N3 (hakios): the wait data and the kernel return addresses of the threads of a task, for the STUCK dump of the
++ * ktop beat thread (drivers/board/drivers.c). The beat takes no thread lock: the task lock is only tried, and the
++ * thread fields are read as they are. The frames come from the saved kernel state (machine.kpcb, else the kernel
++ * state at kstackptr) and are walked with the frame-pointer chain: a frame is read only if it is 16-byte aligned,
++ * lies within the thread's kernel stack [kernel_stack, kernel_stack + KERNEL_STACK_SIZE) and is above the frame
++ * before it. Addresses are printed unslid.
++ */
++extern void loader_log_line(const char *);
++extern boolean_t ml_validate_nofault(vm_offset_t virtsrc, vm_size_t size);
++
++/*
++ * v7 (hakios): vmfail=NAME[,NAME] traces the failing memory calls of the named processes (NAME is a prefix of
++ * proc_best_name). The failing exits of the memory calls (osfmk/vm/vm_user.c, bsd/kern/kern_mman.c; patches
++ * 0005-vm and 0006-bsd-process) call hakios_vmfail_match() (1 when the current process is traced; 0 at once when
++ * the boot argument is empty) and then hakios_vmfail_log(). vmfail_max=N (default 300) bounds the lines per boot.
++ */
++extern boolean_t PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
++extern boolean_t PE_parse_boot_arg_str(const char *arg_string, char *arg_ptr, int size);
++extern int proc_selfpid(void);
++
++#define HAKIOS_VMFAIL_NAMES     2       /* names in vmfail= */
++#define HAKIOS_VMFAIL_LEN       32      /* characters per name */
++
++static char hakios_vmfail_name[HAKIOS_VMFAIL_NAMES][HAKIOS_VMFAIL_LEN];
++volatile int hakios_vmfail_armed;               /* set by the ktop heartbeat (drivers/board/drivers.c) */
++static volatile int hakios_vmfail_count = -1;   /* -1: the boot arguments are not read yet */
++static uint32_t hakios_vmfail_max = 300;
++static uint32_t hakios_vmfail_lines;
++static uint32_t hakios_vmfail_hidden;
++
++static void
++hakios_vmfail_setup(void)
++{
++	char arg[2 * HAKIOS_VMFAIL_LEN + 2];
++	const char *s;
++	int n = 0;
++	uint32_t max = 0;
++
++	if (PE_parse_boot_argn("hk_vmfail_max", &max, sizeof(max))) {
++		hakios_vmfail_max = max;
++	}
++	if (PE_parse_boot_arg_str("hk_vmfail", arg, sizeof(arg)) && arg[0] != '\0') {
++		s = arg;
++		while (*s != '\0' && n < HAKIOS_VMFAIL_NAMES) {
++			int len = 0;
++
++			while (s[len] != '\0' && s[len] != ',' && len < HAKIOS_VMFAIL_LEN - 1) {
++				hakios_vmfail_name[n][len] = s[len];
++				len++;
++			}
++			if (len > 0) {
++				hakios_vmfail_name[n][len] = '\0';
++				n++;
++			}
++			s += len;
++			while (*s != '\0' && *s != ',') {
++				s++;            /* a name longer than the buffer: the rest is dropped */
++			}
++			if (*s == ',') {
++				s++;
++			}
++		}
++	}
++	hakios_vmfail_count = n;        /* last: the names are complete once the count is set */
++}
++
++int
++hakios_vmfail_match(void)
++{
++	proc_t p;
++	const char *name;
++
++	/* (armed by the ktop heartbeat thread once userland is up: before that the callers are the kernel's own bootstrap
++	 * threads, and asking them for a process is not safe) */
++	if (!hakios_vmfail_armed) {
++		return 0;
++	}
++	if (hakios_vmfail_count < 0) {
++		hakios_vmfail_setup();
++	}
++	if (hakios_vmfail_count == 0) {
++		return 0;
++	}
++	p = current_proc();
++	if (p == NULL) {
++		return 0;
++	}
++	name = proc_best_name(p);
++	for (int i = 0; i < hakios_vmfail_count; i++) {
++		const char *want = hakios_vmfail_name[i];
++		int k = 0;
++
++		while (want[k] != '\0' && name[k] == want[k]) {
++			k++;
++		}
++		if (want[k] == '\0') {          /* the whole prefix matched */
++			return 1;
++		}
++	}
++	return 0;
++}
++
++void
++hakios_vmfail_log(const char *what, uint64_t a, uint64_t b, uint64_t c, int err)
++{
++	char line[200];
++
++	if (hakios_vmfail_lines >= hakios_vmfail_max) {
++		if (!hakios_vmfail_hidden) {
++			hakios_vmfail_hidden = 1;
++			snprintf(line, sizeof(line), "hakios: vmfail further failures not shown (vmfail_max %u)\n", hakios_vmfail_max);
++			loader_log_line(line);
++		}
++		return;
++	}
++	hakios_vmfail_lines++;
++	snprintf(line, sizeof(line), "hakios: vmfail %s[%d] %s a=0x%llx b=0x%llx c=0x%llx -> %d\n",
++	    proc_best_name(current_proc()), proc_selfpid(), what,
++	    (unsigned long long)a, (unsigned long long)b, (unsigned long long)c, err);
++	loader_log_line(line);
++}
++
++#define HAKIOS_WAIT_THREADS     12      /* threads of a task per dump */
++#define HAKIOS_WAIT_FRAMES      14      /* return addresses per thread */
++#define HAKIOS_WAIT_PER_LINE    7       /* addresses on one bt line (kept under 200 characters) */
++
++/*
++ * N4 (hakios): the frames of a thread's saved kernel state, innermost first: the saved pc and lr, then the frame-pointer
++ * chain. Shared by hakios_task_wait_dump and hakios_thread_census. Returns the number of frames written (at most max).
++ */
++static int
++hakios_thread_frames(thread_t th, uintptr_t *frames, int max)
++{
++	uintptr_t lo = (uintptr_t)th->kernel_stack;
++	uintptr_t hi = lo + KERNEL_STACK_SIZE;
++	uintptr_t fp = 0, prev = 0, pc = 0, lr = 0;
++	arm_saved_state_t *pcb = th->machine.kpcb;
++	int nf = 0;
++
++	if (pcb != NULL && ml_validate_nofault((vm_offset_t)pcb, sizeof(*pcb))) {
++		fp = (uintptr_t)pcb->ss_64.fp;
++		lr = (uintptr_t)pcb->ss_64.lr;
++		pc = (uintptr_t)pcb->ss_64.pc;
++	} else if (lo != 0 && th->machine.kstackptr != NULL) {
++		arm_kernel_saved_state_t *ks = &thread_get_kernel_state(th)->machine.ss;
++
++		fp = (uintptr_t)ks->fp;
++		lr = (uintptr_t)ks->lr;
++		pc = 0;
++	}
++	if (pc != 0 && nf < max) {
++		frames[nf++] = VM_KERNEL_UNSLIDE(pc);
++	}
++	if (lr != 0 && nf < max) {
++		frames[nf++] = VM_KERNEL_UNSLIDE(lr);
++	}
++	while (nf < max && fp != 0 && lo != 0) {
++		uintptr_t next_fp, ret;
++
++		if (fp & 0xf) {
++			break;                  /* not 16-byte aligned */
++		}
++		if (fp < lo || fp > hi - 16) {
++			break;                  /* outside the thread's kernel stack */
++		}
++		if (prev != 0 && fp <= prev) {
++			break;                  /* the chain must go up the stack */
++		}
++		next_fp = *(volatile uintptr_t *)fp;
++		ret = *(volatile uintptr_t *)(fp + 8);
++		frames[nf++] = VM_KERNEL_UNSLIDE(ret);
++		prev = fp;
++		fp = next_fp;
++	}
++	return nf;
++}
++
++void
++hakios_task_wait_dump(task_t task, int pid)
++{
++	char line[200];
++	thread_t th;
++	int nthr = 0;
++	static volatile uint32_t slide_done;
++
++	if (!task_lock_try(task)) {
++		snprintf(line, sizeof(line), "ktop:   W pid %d task lock busy\n", pid);
++		loader_log_line(line);
++		return;
++	}
++	if (!slide_done) {
++		slide_done = 1;
++		snprintf(line, sizeof(line), "ktop:   W slide 0x%llx\n", (unsigned long long)vm_kernel_slide);
++		loader_log_line(line);
++	}
++	for (th = (thread_t)(void *)queue_first(&task->threads);
++	    !queue_end(&task->threads, (queue_entry_t)th);
++	    th = (thread_t)(void *)queue_next(&th->task_threads)) {
++		uintptr_t frames[HAKIOS_WAIT_FRAMES];
++		uintptr_t lo;
++		int nf;
++
++		if (++nthr > HAKIOS_WAIT_THREADS) {
++			break;
++		}
++		snprintf(line, sizeof(line),
++		    "ktop:   W pid %d thr %d state 0x%x reason %d wr %d event 0x%llx waitq 0x%llx cont 0x%llx\n",
++		    pid, nthr, (unsigned int)th->state, (int)th->block_hint, (int)th->wait_result,
++		    (unsigned long long)th->wait_event, (unsigned long long)(uintptr_t)th->waitq.wq_q,
++		    (unsigned long long)(th->continuation != NULL ? VM_KERNEL_UNSLIDE((uintptr_t)th->continuation) : 0));
++		loader_log_line(line);
++
++		if (th == current_thread() || (th->state & TH_RUN)) {
++			snprintf(line, sizeof(line), "ktop:   W pid %d thr %d running\n", pid, nthr);
++			loader_log_line(line);
++			continue;
++		}
++
++		lo = (uintptr_t)th->kernel_stack;
++		nf = hakios_thread_frames(th, frames, HAKIOS_WAIT_FRAMES);
++		if (nf == 0) {
++			snprintf(line, sizeof(line), "ktop:   W pid %d thr %d bt none (stack 0x%llx)\n", pid, nthr,
++			    (unsigned long long)lo);
++			loader_log_line(line);
++			continue;
++		}
++		for (int i = 0; i < nf; i += HAKIOS_WAIT_PER_LINE) {
++			int k = snprintf(line, sizeof(line), "ktop:   W pid %d thr %d bt", pid, nthr);
++
++			for (int j = i; j < nf && j < i + HAKIOS_WAIT_PER_LINE; j++) {
++				k += snprintf(line + k, sizeof(line) - k, " 0x%llx", (unsigned long long)frames[j]);
++			}
++			snprintf(line + k, sizeof(line) - k, "\n");
++			loader_log_line(line);
++		}
++	}
++	task_unlock(task);
++}
++
++/*
++ * N4 (hakios): the thread census of the STUCK dump (drivers/board/drivers.c, called by the beat thread only, so the
++ * static tables are not shared). The tasks list is read under tasks_threads_lock if it can be taken without waiting,
++ * else without it. Limits: 400 tasks, 12 threads per task (64 for the kernel task), 1500 threads in all. Threads are
++ * read without their lock. Nothing here sleeps or allocates; every line goes through snprintf and loader_log_line.
++ */
++#define HAKIOS_CENSUS_TASKS     400
++#define HAKIOS_CENSUS_THREADS   1500
++#define HAKIOS_CENSUS_PER_TASK  12
++#define HAKIOS_CENSUS_KTHR      64
++#define HAKIOS_CENSUS_KEYS      64
++#define HAKIOS_CENSUS_FRAMES    7
++
++struct hakios_census_key {
++	uintptr_t key;
++	uint32_t n;
++	int pid;                        /* pid of the first thread with this key */
++	uintptr_t waitq;                /* waitq of the first thread with this key */
++	int printed;
++};
++
++/* one thread into a histogram: the key is found or added; a full table counts the thread in *other */
++static void
++hakios_census_add(struct hakios_census_key *tab, uint32_t *used, uint32_t *other, uintptr_t key, int pid, uintptr_t waitq)
++{
++	for (uint32_t i = 0; i < *used; i++) {
++		if (tab[i].key == key) {
++			tab[i].n++;
++			return;
++		}
++	}
++	if (*used < HAKIOS_CENSUS_KEYS) {
++		tab[*used].key = key;
++		tab[*used].n = 1;
++		tab[*used].pid = pid;
++		tab[*used].waitq = waitq;
++		tab[*used].printed = 0;
++		(*used)++;
++		return;
++	}
++	(*other)++;
++}
++
++/* the entries with n >= min, largest first (a selection print: no sort, no allocation) */
++static void
++hakios_census_print(struct hakios_census_key *tab, uint32_t used, int is_cont, uint32_t min)
++{
++	char line[200];
++
++	for (;;) {
++		int best = -1;
++
++		for (uint32_t i = 0; i < used; i++) {
++			if (!tab[i].printed && tab[i].n >= min && (best < 0 || tab[i].n > tab[best].n)) {
++				best = (int)i;
++			}
++		}
++		if (best < 0) {
++			break;
++		}
++		tab[best].printed = 1;
++		if (is_cont) {
++			snprintf(line, sizeof(line), "ktop:   C cont 0x%llx n %u first pid %d\n",
++			    (unsigned long long)VM_KERNEL_UNSLIDE(tab[best].key), tab[best].n, tab[best].pid);
++		} else {
++			snprintf(line, sizeof(line), "ktop:   C event 0x%llx n %u first pid %d waitq 0x%llx\n",
++			    (unsigned long long)tab[best].key, tab[best].n, tab[best].pid,
++			    (unsigned long long)tab[best].waitq);
++		}
++		loader_log_line(line);
++	}
++}
++
++/*
++ * N6 (hakios): the wait events of the stack-blocked user threads (the S block), with the number of threads on each, and
++ * the runnable threads that are not on a processor. hakios_vm_object_dump is osfmk/vm/bsd_vm.c (patch 0005-vm).
++ */
++extern void hakios_vm_object_dump(uintptr_t addr);
++#define HAKIOS_CENSUS_OBJ       16      /* distinct wait events kept */
++#define HAKIOS_CENSUS_OBJ_PRINT 8       /* events printed (two or more threads first) */
++#define HAKIOS_CENSUS_RUN       60      /* runnable threads printed */
++#define HAKIOS_CENSUS_RUN_FRAMES 14     /* frames per runnable thread: two lines of 7 */
++
++struct hakios_obj_ent {
++	uintptr_t ev;
++	uint32_t n;
++};
++
++static void
++hakios_obj_note(struct hakios_obj_ent *tab, uint32_t *used, uintptr_t ev)
++{
++	for (uint32_t i = 0; i < *used; i++) {
++		if (tab[i].ev == ev) {
++			tab[i].n++;
++			return;
++		}
++	}
++	if (*used < HAKIOS_CENSUS_OBJ) {
++		tab[*used].ev = ev;
++		tab[*used].n = 1;
++		(*used)++;
++	}
++}
++
++/* true if some processor has th as its active thread (read without locks) */
++static boolean_t
++hakios_on_cpu(thread_t th)
++{
++	for (int i = 0; i < MAX_CPUS; i++) {
++		processor_t p = processor_array[i];
++
++		if (p != PROCESSOR_NULL && p->active_thread == th) {
++			return TRUE;
++		}
++	}
++	return FALSE;
++}
++
++/* N8 (hakios): user threads that are runnable and not on a processor, printed per call */
++#define HAKIOS_SCHED_Q  12
++
++extern const char *proc_name_address(void *p);
++
++static boolean_t
++hakios_task_is_springboard(task_t t)
++{
++	void *bsd = get_bsdtask_info(t);
++
++	return bsd != NULL && strncmp(proc_name_address(bsd), "SpringBoard", 12) == 0;
++}
++
++/* whole milliseconds from then to now (absolute time); 0 when unset or when now is earlier */
++static uint64_t
++hakios_ms_since(uint64_t now, uint64_t then)
++{
++	uint64_t ns = 0;
++
++	if (then == 0 || now < then) {
++		return 0;
++	}
++	absolutetime_to_nanoseconds(now - then, &ns);
++	return ns / 1000000ULL;
++}
++
++void
++hakios_thread_census(void)
++{
++	char line[200];
++	static struct hakios_census_key cont_tab[HAKIOS_CENSUS_KEYS], ev_tab[HAKIOS_CENSUS_KEYS];
++	static uint32_t cont_used, cont_other, ev_used, ev_other;
++	struct hakios_obj_ent obj_tab[HAKIOS_CENSUS_OBJ];
++	uint32_t obj_used = 0;
++	task_t task;
++	thread_t th;
++	uint32_t ntask = 0, nthr_all = 0, waiting = 0, running = 0, uninterruptible = 0, n1 = 0;
++	boolean_t locked;
++
++	cont_used = cont_other = ev_used = ev_other = 0;
++	locked = lck_mtx_try_lock(&tasks_threads_lock);
++
++	queue_iterate(&tasks, task, task_t, tasks) {
++		int is_kernel = (task == kernel_task);
++		int pid = pid_from_task(task);
++		uint32_t nth = 0;
++
++		if (++ntask > HAKIOS_CENSUS_TASKS || nthr_all >= HAKIOS_CENSUS_THREADS) {
++			break;
++		}
++		for (th = (thread_t)(void *)queue_first(&task->threads);
++		    !queue_end(&task->threads, (queue_entry_t)th);
++		    th = (thread_t)(void *)queue_next(&th->task_threads)) {
++			uint16_t state;
++			int run_now, is_waiting;
++			uintptr_t cont;
++
++			if (++nth > (is_kernel ? HAKIOS_CENSUS_KTHR : HAKIOS_CENSUS_PER_TASK) ||
++			    nthr_all >= HAKIOS_CENSUS_THREADS) {
++				break;
++			}
++			nthr_all++;
++			state = th->state;
++			run_now = (state & TH_RUN) != 0;
++			is_waiting = (state & TH_WAIT) != 0 && !run_now;
++			cont = (uintptr_t)th->continuation;
++			if (run_now) {
++				running++;
++			}
++			if (is_waiting) {
++				waiting++;
++				if (state & TH_UNINT) {
++					uninterruptible++;
++				}
++				if (cont != 0) {
++					hakios_census_add(cont_tab, &cont_used, &cont_other, cont, pid, 0);
++				} else {
++					hakios_census_add(ev_tab, &ev_used, &ev_other, (uintptr_t)th->wait_event, pid,
++					    (uintptr_t)th->waitq.wq_q);
++				}
++			}
++			if (is_kernel) {
++				uintptr_t frames[HAKIOS_CENSUS_FRAMES];
++				int nf = 0;
++
++				snprintf(line, sizeof(line), "ktop:   K thr %u state 0x%x ev 0x%llx cont 0x%llx hint %d\n", nth,
++				    (unsigned int)state, (unsigned long long)th->wait_event,
++				    (unsigned long long)(cont != 0 ? VM_KERNEL_UNSLIDE(cont) : 0), (int)th->block_hint);
++				loader_log_line(line);
++				if (th != current_thread() && !run_now && th->kernel_stack != 0) {
++					nf = hakios_thread_frames(th, frames, HAKIOS_CENSUS_FRAMES);
++				}
++				if (nf > 0) {
++					int k = snprintf(line, sizeof(line), "ktop:   K thr %u bt", nth);
++
++					for (int j = 0; j < nf; j++) {
++						k += snprintf(line + k, sizeof(line) - k, " 0x%llx", (unsigned long long)frames[j]);
++					}
++					snprintf(line + k, sizeof(line) - k, "\n");
++					loader_log_line(line);
++				}
++			}
++		}
++	}
++	if (locked) {
++		lck_mtx_unlock(&tasks_threads_lock);
++	}
++
++	hakios_census_print(cont_tab, cont_used, 1, 0);
++	snprintf(line, sizeof(line), "ktop:   C cont other n %u\n", cont_other);
++	loader_log_line(line);
++	hakios_census_print(ev_tab, ev_used, 0, 2);
++	for (uint32_t i = 0; i < ev_used; i++) {
++		if (ev_tab[i].n == 1) {
++			n1++;
++		}
++	}
++	snprintf(line, sizeof(line), "ktop:   C events with n=1: %u\n", n1);
++	loader_log_line(line);
++	if (ev_other != 0) {
++		snprintf(line, sizeof(line), "ktop:   C events other n %u\n", ev_other);
++		loader_log_line(line);
++	}
++	/*
++	 * N5 (hakios): stacks of the waiting user threads that have no continuation, at most 80 per call, same per-task and
++	 * total limits as above, same try-lock. Nothing here allocates or sleeps.
++	 */
++#define HAKIOS_CENSUS_STK              80
++#define HAKIOS_CENSUS_STK_FRAMES       14
++	{
++		uint32_t nstk = 0, ntask2 = 0, nthr2 = 0;
++		boolean_t locked2 = lck_mtx_try_lock(&tasks_threads_lock);
++
++		queue_iterate(&tasks, task, task_t, tasks) {
++			int pid2;
++
++			if (++ntask2 > HAKIOS_CENSUS_TASKS || nthr2 >= HAKIOS_CENSUS_THREADS || nstk >= HAKIOS_CENSUS_STK) {
++				break;
++			}
++			if (task == kernel_task) {
++				continue;
++			}
++			pid2 = pid_from_task(task);
++			{
++				uint32_t nth2 = 0;
++
++				for (th = (thread_t)(void *)queue_first(&task->threads);
++				    !queue_end(&task->threads, (queue_entry_t)th);
++				    th = (thread_t)(void *)queue_next(&th->task_threads)) {
++					uintptr_t frames[HAKIOS_CENSUS_STK_FRAMES];
++					uint16_t st;
++					int nf;
++
++					if (++nth2 > HAKIOS_CENSUS_PER_TASK || nthr2 >= HAKIOS_CENSUS_THREADS) {
++						break;
++					}
++					nthr2++;
++					st = th->state;
++					if ((st & TH_WAIT) == 0 || (st & TH_RUN) != 0 || th->continuation != NULL || th->kernel_stack == 0) {
++						continue;
++					}
++					if (nstk >= HAKIOS_CENSUS_STK) {
++						break;
++					}
++					nstk++;
++					hakios_obj_note(obj_tab, &obj_used, (uintptr_t)th->wait_event);
++					snprintf(line, sizeof(line), "ktop:   S pid %d thr %u st 0x%x ev 0x%llx\n", pid2, nth2,
++					    (unsigned int)st, (unsigned long long)th->wait_event);
++					loader_log_line(line);
++					nf = hakios_thread_frames(th, frames, HAKIOS_CENSUS_STK_FRAMES);
++					for (int i = 0; i < nf; i += HAKIOS_CENSUS_FRAMES) {
++						int k = snprintf(line, sizeof(line), "ktop:   S bt");
++
++						for (int j = i; j < nf && j < i + HAKIOS_CENSUS_FRAMES; j++) {
++							k += snprintf(line + k, sizeof(line) - k, " 0x%llx", (unsigned long long)frames[j]);
++						}
++						snprintf(line + k, sizeof(line) - k, "\n");
++						loader_log_line(line);
++					}
++				}
++			}
++		}
++		if (locked2) {
++			lck_mtx_unlock(&tasks_threads_lock);
++		}
++	}
++#undef HAKIOS_CENSUS_STK
++#undef HAKIOS_CENSUS_STK_FRAMES
++
++	/*
++	 * N6 (hakios): up to 8 distinct wait events of the S threads (those with two or more threads first). An event that
++	 * looks like a kernel heap address (16-byte aligned, above the kernel image) is read as a vm_object, event & ~7.
++	 */
++	{
++		uint32_t printed = 0;
++
++		for (uint32_t pass = 0; pass < 2; pass++) {
++			for (uint32_t i = 0; i < obj_used && printed < HAKIOS_CENSUS_OBJ_PRINT; i++) {
++				uintptr_t ev = obj_tab[i].ev, p = ev & ~(uintptr_t)7;
++
++				if ((pass == 0) != (obj_tab[i].n >= 2)) {
++					continue;
++				}
++				printed++;
++				snprintf(line, sizeof(line), "ktop:   O ev 0x%llx n %u\n", (unsigned long long)ev, obj_tab[i].n);
++				loader_log_line(line);
++				if ((p & 0xf) == 0 && p > (uintptr_t)vm_kernel_etext && ml_validate_nofault(p, 0x100)) {
++					hakios_vm_object_dump(p);
++				}
++			}
++		}
++	}
++
++	/*
++	 * N6 (hakios): the threads that are runnable (TH_RUN) but not on a processor and not the current thread, user and
++	 * kernel alike, at most 60 of them; two bt lines of 7 unslid frames each. Same limits and try-lock as above.
++	 */
++	{
++		uint32_t nrun = 0, ntask3 = 0, nthr3 = 0;
++		boolean_t locked3 = lck_mtx_try_lock(&tasks_threads_lock);
++
++		queue_iterate(&tasks, task, task_t, tasks) {
++			int pid3;
++			uint32_t nth3 = 0;
++			boolean_t is_k3 = (task == kernel_task);
++
++			if (++ntask3 > HAKIOS_CENSUS_TASKS || nthr3 >= HAKIOS_CENSUS_THREADS || nrun >= HAKIOS_CENSUS_RUN) {
++				break;
++			}
++			pid3 = pid_from_task(task);
++			for (th = (thread_t)(void *)queue_first(&task->threads);
++			    !queue_end(&task->threads, (queue_entry_t)th);
++			    th = (thread_t)(void *)queue_next(&th->task_threads)) {
++				uintptr_t frames[HAKIOS_CENSUS_RUN_FRAMES];
++				uint16_t st;
++				int nf;
++
++				if (++nth3 > (is_k3 ? HAKIOS_CENSUS_KTHR : HAKIOS_CENSUS_PER_TASK) ||
++				    nthr3 >= HAKIOS_CENSUS_THREADS || nrun >= HAKIOS_CENSUS_RUN) {
++					break;
++				}
++				nthr3++;
++				st = th->state;
++				if ((st & TH_RUN) == 0 || th == current_thread() || (st & TH_IDLE) != 0 || th->kernel_stack == 0) {
++					continue;
++				}
++				if (hakios_on_cpu(th)) {
++					continue;
++				}
++				nrun++;
++				snprintf(line, sizeof(line), "ktop:   R pid %d thr %u st 0x%x\n", pid3, nth3, (unsigned int)st);
++				loader_log_line(line);
++				nf = hakios_thread_frames(th, frames, HAKIOS_CENSUS_RUN_FRAMES);
++				for (int i = 0; i < nf; i += HAKIOS_CENSUS_FRAMES) {
++					int k = snprintf(line, sizeof(line), "ktop:   R bt");
++
++					for (int j = i; j < nf && j < i + HAKIOS_CENSUS_FRAMES; j++) {
++						k += snprintf(line + k, sizeof(line) - k, " 0x%llx", (unsigned long long)frames[j]);
++					}
++					snprintf(line + k, sizeof(line) - k, "\n");
++					loader_log_line(line);
++				}
++			}
++		}
++		if (locked3) {
++			lck_mtx_unlock(&tasks_threads_lock);
++		}
++	}
++
++	/*
++	 * N8 (hakios): why runnable threads are not dispatched. Up to HAKIOS_SCHED_Q user threads that are runnable and not
++	 * on a processor, SpringBoard's first; then each processor and each pset. Plain reads, no locks, so the values may be
++	 * stale. thread_get_runq() is not used: it asserts the thread lock, so th->__runq.runq is read directly.
++	 */
++	{
++		uint64_t now_abs = mach_absolute_time();
++		uint32_t nq = 0;
++		boolean_t lockq = lck_mtx_try_lock(&tasks_threads_lock);
++
++		for (uint32_t pass = 0; pass < 2 && nq < HAKIOS_SCHED_Q; pass++) {
++			uint32_t ntaskq = 0;
++			task_t tq;
++
++			queue_iterate(&tasks, tq, task_t, tasks) {
++				uint32_t nthq = 0;
++
++				if (nq >= HAKIOS_SCHED_Q || ++ntaskq > HAKIOS_CENSUS_TASKS) {
++					break;
++				}
++				if (tq == kernel_task || hakios_task_is_springboard(tq) != (pass == 0)) {
++					continue;
++				}
++				for (thread_t tht = (thread_t)(void *)queue_first(&tq->threads);
++				    !queue_end(&tq->threads, (queue_entry_t)tht) && nq < HAKIOS_SCHED_Q;
++				    tht = (thread_t)(void *)queue_next(&tht->task_threads)) {
++					uint16_t stq;
++					processor_t runq;
++
++					nthq++;
++					stq = tht->state;
++					if ((stq & TH_RUN) == 0 || tht == current_thread() || (stq & TH_IDLE) != 0 || hakios_on_cpu(tht)) {
++						continue;
++					}
++					nq++;
++					runq = tht->__runq.runq;
++					snprintf(line, sizeof(line),
++					    "ktop:   Q pid %d thr %u pri %d/%d bucket %d runq 0x%llx bound_proc 0x%llx bound_pset %d "
++					    "last_run_ago_ms %llu sched_flags 0x%x state 0x%x\n",
++					    pid_from_task(tq), nthq, (int)tht->sched_pri, (int)tht->base_pri, (int)tht->th_sched_bucket,
++					    (unsigned long long)(uintptr_t)runq, (unsigned long long)(uintptr_t)tht->bound_processor,
++					    (int)tht->th_bound_pset_id, (unsigned long long)hakios_ms_since(now_abs, tht->last_run_time),
++					    (unsigned int)tht->sched_flags, (unsigned int)stq);
++					loader_log_line(line);
++				}
++			}
++		}
++		if (lockq) {
++			lck_mtx_unlock(&tasks_threads_lock);
++		}
++	}
++
++	/* N8 (hakios): the processors; the pset of each processor is read only if its pointer validates */
++	{
++		uint64_t now_abs = mach_absolute_time();
++
++		for (int i = 0; i < MAX_CPUS; i++) {
++			processor_t pr = processor_array[i];
++			int psid = -1;
++
++			if (pr == PROCESSOR_NULL) {
++				continue;
++			}
++			if (pr->processor_set != PROCESSOR_SET_NULL &&
++			    ml_validate_nofault((uintptr_t)pr->processor_set, sizeof(struct processor_set))) {
++				psid = (int)pr->processor_set->pset_id;
++			}
++			snprintf(line, sizeof(line),
++			    "ktop:   Q cpu %d state %d active_thr 0x%llx active_pri %d idle_thr 0x%llx runq_count %d "
++			    "last_dispatch_ago_ms %llu pset %d rec %d\n",
++			    pr->cpu_id, (int)pr->state, (unsigned long long)(uintptr_t)pr->active_thread, pr->current_pri,
++			    (unsigned long long)(uintptr_t)pr->idle_thread, pr->runq.count,
++			    (unsigned long long)hakios_ms_since(now_abs, pr->last_dispatch), psid, (int)pr->is_recommended);
++			loader_log_line(line);
++		}
++	}
++
++	/* N8 (hakios): the psets (Clutch: the thread count of the pset's clutch root, scr_thr_count) */
++	for (int i = 0; i < MAX_PSETS; i++) {
++		processor_set_t ps = pset_array[i];
++		unsigned int clutch_thr = 0;
++
++		if (ps == PROCESSOR_SET_NULL || !ml_validate_nofault((uintptr_t)ps, sizeof(struct processor_set))) {
++			continue;
++		}
++#if CONFIG_SCHED_CLUTCH
++		clutch_thr = ps->pset_clutch_root.scr_thr_count;
++#endif
++		snprintf(line, sizeof(line),
++		    "ktop:   Q pset %u cpus %d rec 0x%llx run 0x%llx idle 0x%llx pset_runq %d clutch_thr %u rt_runq %d\n",
++		    (unsigned int)ps->pset_id, ps->online_processor_count, (unsigned long long)ps->recommended_bitmask,
++		    (unsigned long long)ps->cpu_state_map[PROCESSOR_RUNNING], (unsigned long long)ps->cpu_state_map[PROCESSOR_IDLE],
++		    ps->pset_runq.count, clutch_thr, (int)ps->rt_runq.count);
++		loader_log_line(line);
++	}
++	{
++		extern _Atomic uint32_t sched_tick;
++
++		snprintf(line, sizeof(line), "ktop:   Q sched_tick %u\n", (unsigned int)sched_tick);
++		loader_log_line(line);
++	}
++
++	snprintf(line, sizeof(line), "ktop:   C total tasks %u threads %u waiting %u running %u uninterruptible %u\n",
++	    ntask, nthr_all, waiting, running, uninterruptible);
++	loader_log_line(line);
++	snprintf(line, sizeof(line), "ktop:   C slide 0x%llx\n", (unsigned long long)vm_kernel_slide);
++	loader_log_line(line);
++}
++
+ int
+ fill_taskthreadschedinfo(task_t task, uint64_t thread_id, struct proc_threadschedinfo_internal *thread_sched_info)
+ {
 diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
 --- a/osfmk/kern/debug.c
 +++ b/osfmk/kern/debug.c
@@ -448,7 +1194,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
 diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
 --- a/osfmk/kern/startup.c
 +++ b/osfmk/kern/startup.c
-@@ -160,6 +160,7 @@ extern void mbuf_tag_init(void);
+@@ -160,9 +160,23 @@ extern void mbuf_tag_init(void);
  #include <security/mac_mach_internal.h>
  #if CONFIG_VNGUARD
  extern void vnguard_policy_init(void);
@@ -456,7 +1202,48 @@ diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
  #endif
  #endif
  
-@@ -834,6 +835,9 @@ kernel_bootstrap_thread(void)
++#if defined(BCM2837)
++/*
++ * hakios bring-up: the steps of kernel_bootstrap_thread() after spllo() as crumbs, which a loader
++ * watching from another core reports (osfmk/arm64/loader_return.c), and a look at whether
++ * interrupts reach the boot processor (osfmk/arm64/gic_v3_irq.c).
++ */
++extern void loader_checkpoint(uint64_t n);
++extern void gic_v3_irq_probe(const char *where);
++#define HK_CRUMB(n)     loader_checkpoint(n)
++#else
++#define HK_CRUMB(n)     do { } while (0)
++#endif
++
+ #if HYPERVISOR
+ #include <kern/hv_support.h>
+ #endif
+@@ -816,16 +830,24 @@ kernel_bootstrap_thread(void)
+ #endif
+ 	(void) spllo();         /* Allow interruptions */
+ 
++#if defined(BCM2837)
++	HK_CRUMB(69);
++	gic_v3_irq_probe("after spllo");
++	HK_CRUMB(70);
++#endif
++
+ 	/*
+ 	 * This will start displaying progress to the user, start as early as possible
+ 	 */
+ 	initialize_screen(NULL, kPEAcquireScreen);
++	HK_CRUMB(71);
+ 
+ 	/*
+ 	 *	Initialize the shared region module.
+ 	 */
+ 	vm_commpage_init();
+ 	vm_commpage_text_init();
++	HK_CRUMB(72);
+ 
+ #if CONFIG_MACF
+ 	kernel_bootstrap_log("mac_policy_initmach");
+@@ -834,13 +856,18 @@ kernel_bootstrap_thread(void)
  	kernel_bootstrap_log("vnguard_policy_init");
  	vnguard_policy_init();
  #endif
@@ -464,9 +1251,18 @@ diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
 +	kernel_bootstrap_log("minimac_policy_init");
 +	minimac_policy_init();
  #endif
++	HK_CRUMB(73);
  
  #if CONFIG_DTRACE
-@@ -861,6 +865,14 @@ kernel_bootstrap_thread(void)
+ 	kernel_bootstrap_log("dtrace_early_init");
+ 	dtrace_early_init();
+ 	sdt_early_init();
+ #endif
++	HK_CRUMB(74);
+ 
+ #if CONFIG_EXCLAVES
+ 	exclaves_early_init();
+@@ -861,6 +888,14 @@ kernel_bootstrap_thread(void)
  	csm_initialize_provisioning_profiles();
  #endif
  
@@ -481,15 +1277,62 @@ diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
  	kernel_bootstrap_log("trust_cache_init");
  
  	/* Initialize the runtime for the trust cache interface */
-@@ -868,6 +880,7 @@ kernel_bootstrap_thread(void)
+@@ -868,8 +903,10 @@ kernel_bootstrap_thread(void)
  
  	/* Load the static and engineering trust caches */
  	load_static_trust_cache();
 +#endif /* !BCM2837 */
  
  	kernel_startup_initialize_upto(STARTUP_SUB_LOCKDOWN);
++	HK_CRUMB(75);
  
-@@ -1111,6 +1124,21 @@ scale_setup(void)
+ 	/*
+ 	 * Get rid of segments used to bootstrap kext loading. This removes
+@@ -879,6 +916,7 @@ kernel_bootstrap_thread(void)
+ 	 */
+ 	kernel_bootstrap_log("OSKextRemoveKextBootstrap");
+ 	OSKextRemoveKextBootstrap();
++	HK_CRUMB(76);
+ 
+ #if SOCKETS
+ 	/*
+@@ -890,6 +928,7 @@ kernel_bootstrap_thread(void)
+ 	/* No changes to kernel text and rodata beyond this point. */
+ 	kernel_bootstrap_log("machine_lockdown");
+ 	machine_lockdown();
++	HK_CRUMB(77);
+ 
+ #ifdef CONFIG_XNUPOST
+ 	kern_return_t result = kernel_list_tests();
+@@ -904,6 +943,7 @@ kernel_bootstrap_thread(void)
+ 	kernel_bootstrap_log("PE_lockdown_iokit");
+ 	PE_lockdown_iokit();
+ #endif
++	HK_CRUMB(78);
+ 	/*
+ 	 * max_cpus must be nailed down by the time PE_lockdown_iokit() finishes,
+ 	 * at the latest
+@@ -918,9 +958,11 @@ kernel_bootstrap_thread(void)
+ 	/*
+ 	 *	Start the user bootstrap.
+ 	 */
++	HK_CRUMB(79);
+ #ifdef  MACH_BSD
+ 	bsd_init();
+ #endif
++	HK_CRUMB(80);
+ 
+ 
+ 	/*
+@@ -945,6 +987,7 @@ kernel_bootstrap_thread(void)
+ #endif /* XNU_VM_HAS_DELAYED_PAGES */
+ 
+ 	vm_pages_array_finalize();
++	HK_CRUMB(81);
+ 
+ 	/*
+ 	 *	Become the pageout daemon.
+@@ -1111,6 +1154,21 @@ scale_setup(void)
  		serverperfmode = (pe_serverperfmode != 0);
  	}
  #if defined(__LP64__)
@@ -511,7 +1354,7 @@ diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
  	typeof(task_max) task_max_base = task_max;
  
  
-@@ -1138,8 +1166,11 @@ scale_setup(void)
+@@ -1138,8 +1196,11 @@ scale_setup(void)
  		task_threadmax = task_max;
  		thread_max = task_max * 5;
  	}
