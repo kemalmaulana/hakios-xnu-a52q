@@ -78,6 +78,8 @@
  *   adreno_watch=S     after the last step, say once a second for S seconds (default 20) that
  *                      the machine is still alive, and what was written last
  *   adreno_return=1    when all is over, go back to the loader instead of starting the system
+ *   adreno_zap=1       a legacy-GMU board (A618): load the zap shader in step 19: TrustZone takes the board's zap-memory
+ *                      region (spec 045 G8h; never without being asked). Default 0
  *   adreno_gx=1        a legacy-GMU board (A618): once the GMU's firmware runs, ask it to power the 3D core (the
  *                      "boot" request: the first time the core can get power; spec 045 G8d). Default 0
  *   display_probe=1    before any step: read what the firmware left the display controller
@@ -124,8 +126,9 @@ static const struct adreno_board_profile *gpu_profile;
 #define FW_ZAP_MDT              (gpu_profile ? gpu_profile->zap_mdt : "a660_zap.mdt")
 
 static uint32_t last_step, skip_steps, pause_ms = 2200, fine, watch_seconds = 20;
+static uint32_t adreno_zap;             /* boot-arg adreno_zap=1: step 19 loads the zap shader on a legacy GMU (spec 045 G8h) */
 static uint32_t adreno_gx;              /* boot-arg adreno_gx=1: the boot request to the legacy GMU (spec 045 G8d) */
-#define ADRENO_GEN1_LAST_STEP 20 /* raised by each stage of spec 034 section 3: G2 (step 3, reads) 2 to 3; G3a (step 4, CX switch) 3 to 4; G3b (step 5, clocks) 4 to 5; G4 (steps 6-9, reads of the GMU, RSCC and SMMU) 5 to 9; G5 (step 10, two words of the GMU's data memory) 9 to 10; G6a (step 11, TrustZone is asked which calls exist) 10 to 11; G6 (step 12, the zap shader's signature to TrustZone) 11 to 12; G7a (steps 13-14: the legacy GMU's raw firmware into its code and data memory, no GMU memory or SMMU yet; spec 044) 12 to 14; G7b (step 15 on a legacy GMU: only the RSCC program is written, the processor stays in reset; spec 044) 14 to 15; G7e (step 16 on a legacy GMU: every start register written, the HFI v1 table in memory, the processor still in reset; spec 044) 15 to 16; G7f (the release) at the same cap; G7g (step 17 on a legacy GMU: the first HFI messages, INIT and FW_VERSION) 16 to 17; G8a (step 17 on a legacy GMU: also PERF_TABLE v1, BW_TABLE and TEST, and reads of the mailbox; spec 045) at the same cap; G8b (step 18 on a legacy GMU: the first reads of GBIF and its halt handshake, 3D core off) 17 to 18; G8c, G8d, G8f at the same cap; G8g (step 20 on a legacy GMU: the A618's registers, the microcode start and CP_ME_INIT; step 19 is refused here) 18 to 20 */
+#define ADRENO_GEN1_LAST_STEP 20 /* raised by each stage of spec 034 section 3: G2 (step 3, reads) 2 to 3; G3a (step 4, CX switch) 3 to 4; G3b (step 5, clocks) 4 to 5; G4 (steps 6-9, reads of the GMU, RSCC and SMMU) 5 to 9; G5 (step 10, two words of the GMU's data memory) 9 to 10; G6a (step 11, TrustZone is asked which calls exist) 10 to 11; G6 (step 12, the zap shader's signature to TrustZone) 11 to 12; G7a (steps 13-14: the legacy GMU's raw firmware into its code and data memory, no GMU memory or SMMU yet; spec 044) 12 to 14; G7b (step 15 on a legacy GMU: only the RSCC program is written, the processor stays in reset; spec 044) 14 to 15; G7e (step 16 on a legacy GMU: every start register written, the HFI v1 table in memory, the processor still in reset; spec 044) 15 to 16; G7f (the release) at the same cap; G7g (step 17 on a legacy GMU: the first HFI messages, INIT and FW_VERSION) 16 to 17; G8a (step 17 on a legacy GMU: also PERF_TABLE v1, BW_TABLE and TEST, and reads of the mailbox; spec 045) at the same cap; G8b (step 18 on a legacy GMU: the first reads of GBIF and its halt handshake, 3D core off) 17 to 18; G8c, G8d, G8f at the same cap; G8g (step 20 on a legacy GMU: the A618's registers, the microcode start and CP_ME_INIT; step 19 is refused here) 18 to 20; G8h (step 19 on a legacy GMU: the zap shader, only with adreno_zap=1) at the same cap */
 static uint32_t step;                   /* the one being performed */
 static uint32_t speed_bin;              /* which of the GPUs of this kind the fuses say this is (step 2) */
 static uint32_t newest_step;            /* the highest one asked for: the one that has not been seen to work */
@@ -2099,6 +2102,7 @@ static bool gbif_probe_legacy(void);
 static bool core_space_legacy(void);
 static bool gpu_set_legacy(void);
 static bool core_start_legacy(void);
+static bool zap_load_legacy(void);
 static struct block gpu;                /* (defined with its registers further down) */
 static bool gmu_boot_oob_legacy(void);
 static void gmu_slumber_legacy(void);
@@ -3536,6 +3540,86 @@ zap_unload(void)
 	       answer == 0;
 }
 
+/*
+ * THE ZAP SHADER ON A LEGACY GMU (spec 045 section 3.5, G8h): TrustZone takes the board's zap-memory (physical memory, locked
+ * to it from the moment it has authenticated the image) and the 3D core, still in its secure mode, is let out of it by the
+ * shader. Only with adreno_zap=1. The sequence is Linux's (mdt_loader.c, adreno_gpu.c zap_shader_load_mdt) in the vendor's
+ * place (before the command processor starts): give up whatever an earlier kernel left; hand over the header (as G6); tell
+ * TrustZone where the image goes (PAS_MEM_SETUP: the region and 0x1000); only when that has returned 0 map the region and
+ * put the image there (the segment file, zero filled to 0x1000); authenticate and run it. Nothing of the image is printed.
+ * Once the shader is loaded the memory is TrustZone's: it is not read or written again. zap_is_loaded is set as soon as
+ * MEM_SETUP has said yes, so that every stop gives it back (before the 3D core loses its power) even if a later call failed.
+ */
+static bool
+zap_load_legacy(void)
+{
+	char segment_name[40];
+	const uint8_t *segment;
+	volatile uint8_t *memory;
+	uint64_t size = 0, header = 0, answer = ~0ull, zap = gpu_profile->zap_memory;
+	size_t length;
+
+	if (!adreno_zap) {
+		printf("adreno: %u: the zap shader is not loaded (adreno_zap=1 asks for it)\n", step);
+		return true;
+	}
+	if (!cx_ready() || !core_is_on || zap == 0) {
+		printf("adreno: %u: needs the 3D core powered and held (adreno_gx=1, step 18) and the board's zap-memory\n", step);
+		return false;
+	}
+	/* the segment's file: the .mdt's name with .b02 (the one loadable segment, spec 045 3.5) */
+	length = strlen(FW_ZAP_MDT);
+	if (length < 5 || length + 1 > sizeof(segment_name) || strcmp(FW_ZAP_MDT + length - 4, ".mdt") != 0) {
+		printf("adreno: %u: the zap shader's header is not a .mdt file\n", step);
+		return false;
+	}
+	memcpy(segment_name, FW_ZAP_MDT, length - 4);
+	memcpy(segment_name + length - 4, ".b02", 5);
+	segment = image_file(gpu_profile->firmware_directory, segment_name, &size);
+	if (segment == NULL || size == 0 || size > 0x1000) {
+		return false;
+	}
+	announce("ask TrustZone to give up a zap shader that a kernel before this one may have left");
+	printf("adreno: %u: %s\n", step, zap_unload() ? "TrustZone has given up what it had (it says so with none, too)" :
+	    "TRUSTZONE DOES NOT GIVE IT UP: the next answers tell whether it keeps one");
+	announce("hand the zap shader's header to TrustZone, tell it where the image goes, put the image there, and ask "
+	    "TrustZone to authenticate and run it");
+	if (!zap_header(&header)) {
+		return false;
+	}
+	if (scm("to take the zap shader's signature", SCM_64 | SCM_SIP | SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, PAS_GPU,
+	    header, 0, &answer) != 0 || answer != 0) {
+		printf("adreno: %u: TrustZone does not take the signature (%#llx)\n", step, answer);
+		return false;
+	}
+	if (scm("where the image will be", SCM_64 | SCM_SIP | SCM_PAS_MEM_SETUP, SCM_THREE_VALUES, PAS_GPU, zap, 0x1000, &answer) != 0 ||
+	    answer != 0) {
+		printf("adreno: %u: TrustZone does not take the place %#llx (%#llx); nothing was written there\n", step, zap, answer);
+		return false;
+	}
+	zap_is_loaded = true;           /* (every stop now gives it back, whatever follows) */
+	printf("adreno: %u: TrustZone has taken the place %#llx..%#llx\n", step, zap, zap + 0xfff);
+	memory = (volatile uint8_t *)ml_io_map_wcomb(zap, 0x1000);      /* (looked at only now: TrustZone has just said it is not its own) */
+	if (memory == NULL) {
+		printf("adreno: %u: the place cannot be mapped\n", step);
+		return false;
+	}
+	printf("adreno: %u: about to write %llu bytes at %#llx\n", step, size, zap);
+	snprintf(last_write, sizeof(last_write), "step %u wrote the zap shader into memory at %#llx", step, zap);
+	hold(true);
+	for (uint64_t i = 0; i < 0x1000; i++) {
+		memory[i] = i < size ? segment[i] : 0;
+	}
+	hakios_barrier();
+	if (scm("to authenticate the zap shader and run it", SCM_64 | SCM_SIP | SCM_PAS_AUTH_AND_RESET, SCM_ONE_VALUE, PAS_GPU, 0, 0,
+	    &answer) != 0 || answer != 0) {
+		printf("adreno: %u: TrustZone does not authenticate the zap shader (%#llx)\n", step, answer);
+		return false;
+	}
+	printf("adreno: %u: TRUSTZONE HAS AUTHENTICATED AND STARTED THE ZAP SHADER\n", step);
+	return true;
+}
+
 static bool
 step_zap_load(void)
 {
@@ -3544,9 +3628,8 @@ step_zap_load(void)
 	uint64_t size = 0, header = 0, answer = ~0ull;
 
 	if (GEN1) {
-		/* (the zap shader of a legacy GMU is G8h, spec 045: this code is the A660 family's, with the other phone's memory) */
-		printf("adreno: %u: the zap shader is not loaded on a legacy GMU yet\n", step);
-		return true;
+		/* (this code is the A660 family's, with the other phone's memory: a legacy GMU has its own, spec 045 G8h) */
+		return zap_load_legacy();
 	}
 	if (!cx_ready() || !core_is_on) {
 		return false;
@@ -4153,6 +4236,12 @@ gpu_block_stop(void)
 		printf("adreno: %u: the GPU block's bus has been halted%s (rbbm_gbif_halt_ack %#x, gbif halt_ack %#x)\n", step,
 		    core_stuck ? ", the 3D core's side too, and stays so" : " and let go again", rd(gpu.base + RBBM_GBIF_HALT_ACK),
 		    rd(gbif.base + GBIF_HALT_ACK));
+	}
+	if (GEN1 && zap_is_loaded) {
+		/* (given back while the 3D core still has its power and the GMU runs: spec 045 section 3.1 (1) step 2) */
+		printf("adreno: %u: the zap shader: %s\n", step, zap_unload() ? "TrustZone has given it up" :
+		    "TRUSTZONE DOES NOT GIVE IT UP; the next kernel will find it there");
+		zap_is_loaded = false;
 	}
 	if (core_is_on) {
 		put(&gmu, "host2gmu_intr_set", GMU_HOST2GMU_INTR_SET, 1u << (GEN1 ? 24 : 31));      /* (the legacy GMU's release of GPU_SET is bit 24: bit 31 is its DCVS ack) */
@@ -5637,6 +5726,7 @@ hakios_adreno_init(void)
 	}
 	PE_parse_boot_argn("adreno_skip", &skip_steps, sizeof(skip_steps));
 	PE_parse_boot_argn("adreno_gx", &adreno_gx, sizeof(adreno_gx));
+	PE_parse_boot_argn("adreno_zap", &adreno_zap, sizeof(adreno_zap));
 	if (PE_parse_boot_argn("adreno_only", &only, sizeof(only)) && only > 0 && only <= STEPS) {
 		last_step = only;
 		skip_steps = ~(1u << only);
