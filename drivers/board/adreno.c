@@ -2079,6 +2079,7 @@ static volatile struct hfi_table *hfi;  /* the uncached view */
 
 static bool gmu_rscc_legacy(void);
 static bool gmu_pdc_look(void);
+static bool gmu_pdc_legacy(void);
 
 /*
  * Everything the vendor's driver writes before it lets the processor go (a6xx_gmu_register_config,
@@ -2091,7 +2092,7 @@ step_gmu_start(void)
 	uint32_t result = 0;
 
 	if (GEN1) {
-		return gmu_rscc_legacy() && gmu_pdc_look();     /* (G7b: its RSCC program; G7c: and a look at the PDC, reads only) */
+		return gmu_rscc_legacy() && gmu_pdc_look() && gmu_pdc_legacy();     /* (G7b: its RSCC program; G7c: a look at the PDC; G7d: the PDC's program and the RSC's handshakes) */
 	}
 	if (!cx_ready() || !gmu_space_is_on) {
 		return false;
@@ -2281,6 +2282,124 @@ gmu_pdc_look(void)
 	for (unsigned i = 0; i < sizeof(addresses) / sizeof(addresses[0]); i++) {
 		show_rpmh_address(addresses[i]);
 	}
+	return true;
+}
+
+/*
+ * The legacy GMU's PDC program and the RSC's two handshakes (Linux a6xx_gmu_rpmh_init, the non-A650 branch; the vendor's
+ * a6xx_load_pdc_ucode; a6xx_rpmh_stop and a6xx_rpmh_start): spec 044, G7d. The first WRITES to the PDC and to its
+ * sequencer memory (AOSS, outside the GPU block). The addresses of the three commands are what RPMh's command database
+ * has for the rails by name; the values are the fixed tables of both drivers (data = a level's index in the rail's list).
+ * The GMU's processor stays in reset. At the end the RSC is awake (rsc_awake): gpu_block_stop() puts it to sleep again.
+ */
+static bool
+gmu_pdc_legacy(void)
+{
+	static const uint32_t sequence[5] = { 0xfebea1e1, 0xa5a4a3a2, 0x8382a6e0, 0xbce3e284, 0x002081fc };
+	static const uint32_t sleep_data[3] = { 1, 0, 0 };      /* mx, cx, xo */
+	static const uint32_t wake_data[3] = { 2, 2, 3 };
+	static const char *const rails[3] = { "mx.lvl", "cx.lvl", "xo.lvl" };
+	static const unsigned levels_needed[3] = { 3, 3, 4 };   /* the wake data names index 2, 2 and 3 of the rails' lists */
+	uint32_t address[3], wrong = 0;
+
+	if (pdc_seq.phys == 0) {
+		printf("adreno: %u: the board data has no pdc-seq block: not programming the PDC\n", step);
+		return false;
+	}
+	for (unsigned i = 0; i < 3; i++) {
+		uint16_t levels[16];
+		unsigned count = 0;
+
+		address[i] = rpmh_resource(rails[i], levels, &count);
+		if (address[i] == 0 || count < levels_needed[i]) {
+			printf("adreno: %u: RPMh has no \"%s\" with %u levels (%u): not programming the PDC\n", step, rails[i],
+			    levels_needed[i], count);
+			return false;
+		}
+	}
+	if (get(&gmu, "cm3_sysreset", GMU_CM3_SYSRESET) != 1) {
+		printf("adreno: %u: the GMU's processor is not held in reset: not programming the PDC\n", step);
+		return false;
+	}
+	announce("write the legacy GMU's program into the PDC: its sequencer's memory, the sleep and wake commands "
+	    "(mx, cx, xo rails), and enable it (the first writes to the PDC; the always-on part of the SoC)");
+	for (unsigned i = 0; i < 5; i++) {
+		put(&pdc_seq, "pdc_seq mem", 4 * i, sequence[i]);
+	}
+	for (unsigned tcs = 0; tcs < 2; tcs++) {
+		uint32_t base = tcs == 0 ? 4 * 0x1572 : 4 * 0x15d6;     /* control; +4 enable bank; +8 wait bank; +12 command 0 */
+		const uint32_t *data = tcs == 0 ? sleep_data : wake_data;
+
+		put(&pdc, tcs == 0 ? "tcs1 cmd_enable_bank" : "tcs3 cmd_enable_bank", base + 4, 7);
+		put(&pdc, tcs == 0 ? "tcs1 cmd_wait_for_cmpl_bank" : "tcs3 cmd_wait_for_cmpl_bank", base + 8, 0);
+		put(&pdc, tcs == 0 ? "tcs1 control" : "tcs3 control", base, 0);
+		for (unsigned n = 0; n < 3; n++) {
+			uint32_t command = base + 12 + 16 * n;
+
+			put(&pdc, tcs == 0 ? "tcs1 cmd msgid" : "tcs3 cmd msgid", command, 0x10108);
+			put(&pdc, tcs == 0 ? "tcs1 cmd addr" : "tcs3 cmd addr", command + 4, address[n]);
+			put(&pdc, tcs == 0 ? "tcs1 cmd data" : "tcs3 cmd data", command + 8, data[n]);
+		}
+	}
+	put(&pdc, "gpu_seq_start_addr", PDC_GPU_SEQ_START_ADDR, 0);
+	put(&pdc, "gpu_enable", PDC_GPU_ENABLE, 0x80000001);
+
+	for (unsigned i = 0; i < 5; i++) {
+		if (get(&pdc_seq, "pdc_seq mem, read back", 4 * i) != sequence[i]) {
+			wrong++;
+		}
+	}
+	for (unsigned tcs = 0; tcs < 2; tcs++) {
+		uint32_t base = tcs == 0 ? 4 * 0x1572 : 4 * 0x15d6;
+		const uint32_t *data = tcs == 0 ? sleep_data : wake_data;
+
+		if (get(&pdc, tcs == 0 ? "tcs1 cmd_enable_bank, read back" : "tcs3 cmd_enable_bank, read back", base + 4) != 7) {
+			wrong++;
+		}
+		for (unsigned n = 0; n < 3; n++) {
+			uint32_t command = base + 12 + 16 * n;
+
+			if (get(&pdc, tcs == 0 ? "tcs1 cmd addr, read back" : "tcs3 cmd addr, read back", command + 4) != address[n] ||
+			    get(&pdc, tcs == 0 ? "tcs1 cmd data, read back" : "tcs3 cmd data, read back", command + 8) != data[n]) {
+				wrong++;
+			}
+		}
+	}
+	if (get(&pdc, "gpu_enable, read back", PDC_GPU_ENABLE) != 0x80000001) {
+		wrong++;
+	}
+	if (wrong) {
+		printf("adreno: %u: %u of the PDC's words do not read back as written: no handshake\n", step, wrong);
+		return false;
+	}
+	printf("adreno: %u: THE LEGACY GMU'S PDC PROGRAM IS WRITTEN AND READ BACK\n", step);
+
+	announce("hand the GMU's RPMh channel to the always-on sequencer (a6xx_rpmh_stop: control request 1, wait for "
+	    "'asleep'), then take it back (a6xx_rpmh_start: request 2, wait for the acknowledgement and an idle sequencer)");
+	put(&gmu, "rscc_control_req", GMU_RSCC_CONTROL_REQ, 1);
+	if (!wait_for(&rscc, RSCC_RSC_STATUS0_DRV0, RSCC_ASLEEP, RSCC_ASLEEP, 100)) {
+		get(&rscc, "rsc_status0_drv0", RSCC_RSC_STATUS0_DRV0);
+		get(&rscc, "seq_busy_drv0", RSCC_SEQ_BUSY_DRV0);
+		put(&gmu, "rscc_control_req", GMU_RSCC_CONTROL_REQ, 0);
+		printf("adreno: %u: the GMU's RPMh channel does not go to sleep\n", step);
+		return false;
+	}
+	get(&rscc, "rsc_status0_drv0, asleep", RSCC_RSC_STATUS0_DRV0);
+	put(&gmu, "rscc_control_req", GMU_RSCC_CONTROL_REQ, 0);
+	put(&gmu, "rscc_control_req", GMU_RSCC_CONTROL_REQ, 2);
+	if (!wait_for(&gmu, GMU_RSCC_CONTROL_ACK, 2, 2, 100) || !wait_for(&rscc, RSCC_SEQ_BUSY_DRV0, ~0u, 0, 100)) {
+		get(&gmu, "rscc_control_ack", GMU_RSCC_CONTROL_ACK);
+		get(&rscc, "seq_busy_drv0", RSCC_SEQ_BUSY_DRV0);
+		put(&gmu, "rscc_control_req", GMU_RSCC_CONTROL_REQ, 0);
+		printf("adreno: %u: the GMU's RPMh channel does not wake\n", step);
+		return false;
+	}
+	get(&gmu, "rscc_control_ack", GMU_RSCC_CONTROL_ACK);
+	put(&gmu, "rscc_control_req", GMU_RSCC_CONTROL_REQ, 0);
+	get(&rscc, "rsc_status0_drv0, awake", RSCC_RSC_STATUS0_DRV0);
+	get(&rscc, "seq_busy_drv0", RSCC_SEQ_BUSY_DRV0);
+	rsc_awake = true;
+	printf("adreno: %u: THE LEGACY GMU'S RPMh CHANNEL SLEEPS AND WAKES THROUGH THE PDC\n", step);
 	return true;
 }
 
@@ -3336,14 +3455,16 @@ stale_stop(void)
 	need(&rscc);
 	put(&gmu, "cm3_sysreset", GMU_CM3_SYSRESET, 1);
 	gx_off();
-	/* (not on the legacy GMU before spec 044's G7d: its PDC is not programmed, nothing may hand the RSC to the sequencer) */
-	if (!GEN1 && rd(rscc.base + RSCC_SEQ_MEM_0_DRV0) == RSCC_PROGRAM_0 && !(rd(rscc.base + RSCC_RSC_STATUS0_DRV0) & RSCC_ASLEEP)) {
+	/* (on the legacy GMU only if its PDC has been programmed, spec 044 G7d: else nothing may hand the RSC to the sequencer) */
+	bool pdc_ready = !GEN1 || rdw(&pdc, PDC_GPU_ENABLE) == 0x80000001;
+
+	if (pdc_ready && rd(rscc.base + RSCC_SEQ_MEM_0_DRV0) == RSCC_PROGRAM_0 && !(rd(rscc.base + RSCC_RSC_STATUS0_DRV0) & RSCC_ASLEEP)) {
 		put(&gmu, "rscc_control_req", GMU_RSCC_CONTROL_REQ, 1);
 		wait_for(&rscc, RSCC_RSC_STATUS0_DRV0, RSCC_ASLEEP, RSCC_ASLEEP, 100);
 		get(&rscc, "rsc_status0_drv0", RSCC_RSC_STATUS0_DRV0);
 		put(&gmu, "rscc_control_req", GMU_RSCC_CONTROL_REQ, 0);
 	}
-	if (!GEN1 && smmu_layout()) {      /* (not on the legacy GMU before spec 044's G7c: nothing of ours is in its SMMU yet, and its stream table is not written before) */
+	if (smmu_layout()) {
 		for (uint32_t match = 0; match < 3; match++) {
 			put(&smmu, "smr", SMMU_SMR(match), 0);
 			put(&smmu, "s2cr", SMMU_S2CR(match), SMMU_S2CR_FAULT);
