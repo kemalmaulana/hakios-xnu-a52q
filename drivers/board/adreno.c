@@ -122,7 +122,7 @@ static const struct adreno_board_profile *gpu_profile;
 #define FW_ZAP_MDT              (gpu_profile ? gpu_profile->zap_mdt : "a660_zap.mdt")
 
 static uint32_t last_step, skip_steps, pause_ms = 2200, fine, watch_seconds = 20;
-#define ADRENO_GEN1_LAST_STEP 10 /* raised by each stage of spec 034 section 3: G2 (step 3, reads) 2 to 3; G3a (step 4, CX switch) 3 to 4; G3b (step 5, clocks) 4 to 5; G4 (steps 6-9, reads of the GMU, RSCC and SMMU) 5 to 9; G5 (step 10, two words of the GMU's data memory) 9 to 10 */
+#define ADRENO_GEN1_LAST_STEP 11 /* raised by each stage of spec 034 section 3: G2 (step 3, reads) 2 to 3; G3a (step 4, CX switch) 3 to 4; G3b (step 5, clocks) 4 to 5; G4 (steps 6-9, reads of the GMU, RSCC and SMMU) 5 to 9; G5 (step 10, two words of the GMU's data memory) 9 to 10; G6a (step 11, TrustZone is asked which calls exist) 10 to 11 */
 static uint32_t step;                   /* the one being performed */
 static uint32_t speed_bin;              /* which of the GPUs of this kind the fuses say this is (step 2) */
 static uint32_t newest_step;            /* the highest one asked for: the one that has not been seen to work */
