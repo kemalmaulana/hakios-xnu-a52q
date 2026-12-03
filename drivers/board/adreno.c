@@ -731,7 +731,7 @@ step_clocks(void)
 		}
 		get(&gpucc, "gmu_clk_src command", GPUCC_GMU_RCGR);
 		get(&gpucc, "gmu_clk_src source", GPUCC_GMU_RCGR + 4);
-		return true;
+		return measure_clocks();
 	}
 	if (!clock_on(&gpucc, "cb", GPUCC_CB_CBCR, false) ||
 	    !clock_on(&gpucc, "cxo", GPUCC_CXO_CBCR, true) ||
@@ -754,15 +754,17 @@ step_clocks(void)
  * result as "clk_measure"; registers, selections and procedure are its debugcc-yupik.c and
  * clk-debug.c (mainline Linux has no counterpart).
  */
-#define GCC_DEBUG_MUX           0x62000         /* [9:0] which clock goes to the counter */
+#define GCC_DEBUG_MUX           (GEN1 ? 0x62008 : 0x62000)         /* [9:0] which clock goes to the counter */
+/* the legacy GMU's SoC (gcc-sc7180, debugcc-sorrel) lays the debug and counter registers out differently (spec 043 section 4) */
+#define GEN1                    (gpu_profile != NULL && gpu_profile->legacy_gmu)
 #define GCC_DEBUG_MUX_GPUCC     (gpu_profile ? gpu_profile->gcc_debug_gpucc : 0x146)
-#define GCC_DEBUG_DIV           0x62004         /* [3:0] divider - 1; both controllers divide by 2 */
-#define GCC_DEBUG_CBCR          0x62008
-#define GCC_XO_DIV4_CBCR        0x6200c         /* the counter's time base: the crystal / 4, 4.8 MHz */
-#define GCC_MEASURE_CTL         0x62038         /* [19:0] how many ticks of the time base to count for */
+#define GCC_DEBUG_DIV           (GEN1 ? 0x62000 : 0x62004)         /* [3:0] divider - 1; both controllers divide by 2 */
+#define GCC_DEBUG_CBCR          (GEN1 ? 0x62004 : 0x62008)
+#define GCC_XO_DIV4_CBCR        (GEN1 ? 0x43008 : 0x6200c)         /* the counter's time base: the crystal / 4, 4.8 MHz */
+#define GCC_MEASURE_CTL         (GEN1 ? 0x62024 : 0x62038)         /* [19:0] how many ticks of the time base to count for */
 #define MEASURE_RUN             (1u << 20)
 #define MEASURE_CLEAR           (1u << 21)
-#define GCC_MEASURE_STATUS      0x6203c         /* [24:0] the count */
+#define GCC_MEASURE_STATUS      (GEN1 ? 0x62028 : 0x6203c)         /* [24:0] the count */
 #define MEASURE_DONE            (1u << 25)
 #define MEASURE_BRIEF           0x1000          /* ticks: a millisecond */
 #define MEASURE_FULL            0x20000         /* 27 ms */
@@ -771,11 +773,11 @@ step_clocks(void)
 #define GPUCC_DEBUG_CBCR        0x1100
 #define GPUCC_DEBUG_MUX         0x1568          /* [7:0] which of the GPU's clocks */
 #define GPUCC_DEBUG_CXO_AON     0x0b
-#define GPUCC_DEBUG_GX_GFX3D    0x0d            /* the 3D core's own clock */
-#define GPUCC_DEBUG_GX_GMU      0x11
-#define GPUCC_DEBUG_AHB         0x12
-#define GPUCC_DEBUG_CX_GMU      0x1a
-#define GPUCC_DEBUG_CXO         0x1b
+#define GPUCC_DEBUG_GX_GFX3D    (GEN1 ? 0x0c : 0x0d)            /* the 3D core's own clock */
+#define GPUCC_DEBUG_GX_GMU      (GEN1 ? 0x10 : 0x11)
+#define GPUCC_DEBUG_AHB         (GEN1 ? 0x11 : 0x12)
+#define GPUCC_DEBUG_CX_GMU      (GEN1 ? 0x19 : 0x1a)
+#define GPUCC_DEBUG_CXO         (GEN1 ? 0x0a : 0x1b)
 #define GPUCC_DEBUG_HUB_CX_INT  0x1c
 #define GPUCC_DEBUG_CB          0x26
 #define GPUCC_DEBUG_HUB_AON     0x27
@@ -875,7 +877,7 @@ measure_quietly(uint32_t select)
 static bool
 measure_clocks(void)
 {
-	static const struct {
+	const struct {          /* (not static: the selectors are the board's) */
 		const char *name;
 		uint32_t select;
 	} clocks[] = {
@@ -898,6 +900,10 @@ measure_clocks(void)
 		return false;
 	}
 	for (unsigned i = 0; i < sizeof(clocks) / sizeof(clocks[0]); i++) {
+		if (GEN1 && (clocks[i].select == GPUCC_DEBUG_HUB_CX_INT || clocks[i].select == GPUCC_DEBUG_HUB_AON ||
+		    clocks[i].select == GPUCC_DEBUG_CB)) {
+			continue;       /* (the A618 has none of the three) */
+		}
 		hz = measure_quietly(clocks[i].select);
 		if (hz == MEASURE_FAILED) {
 			printf("adreno: %u: measured: %s: the counter did not finish\n", step, clocks[i].name);
