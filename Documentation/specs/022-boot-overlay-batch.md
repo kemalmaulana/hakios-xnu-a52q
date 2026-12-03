@@ -1,0 +1,54 @@
+# 022 — One batch toward the home screen: surface-failure trace, SpringBoard bounce, Brightness_Scale default, devfused loader
+
+Status: draft (2026-12-01). Supports M1 (spec 010) and spec 021 stage 2. Requested by the user: do the four open items together, as one spec, and test them in one boot, because each separate boot costs minutes.
+
+## Objective
+Find out, in one run, why SpringBoard keeps the boot overlay, and try the one known workaround, while the loader gets its activation option for the single flash that is planned.
+
+## Evidence this rests on (all measured, 2026-12-01, `staged-e25`)
+- With Debug logging, backboardd logs `[BootUI] Sustaining the boot overlay: pid 32` (SpringBoard) and `GetRenderOverlayDismissActions` at 04:28:23 and never dismisses it.
+- SpringBoard logs 164 `CGContext...: invalid context 0x0` lines (04:28:18 to 04:28:23) and `Failed to get Metal device for GPU rendering`.
+- Bergamota (NOTES.md line 864): the same symptom on iOS 26 (logo stays, SpringBoard idle, backboardd healthy) was cleared by restarting SpringBoard once; the cause was not found.
+- Bergamota patch `xnu/patches-12377/1029-beryllium-fb-brightness-scale.patch`: `Brightness_Scale` is an int, 16.16 fixed point, 65536.
+
+## Work items (A, B and C are independent files; they run in parallel; D is the one boot)
+### A. Kernel: surface failures and the Brightness_Scale default (files: `drivers/iokit/MiniIOSurface.cpp`; `drivers/iokit/MiniIOMobileFramebuffer.cpp` already has the 65536 default)
+In `IOSurfaceRootUserClient::externalMethod`, after `ret = method(selector, args);`, when `ret != kIOReturnSuccess`, log one line through `IOLog` (it reaches the loader log): `MiniIOSurface: FAIL <procname>[<pid>] selector <n> -> 0x<ret> (scalars <in> in, <out> out; structure <in> in, <out> out)`, at most `surf_fail` lines (boot-arg `surf_fail=N`, default 80, a `TUNABLE(uint32_t, gSurfaceFail, "surf_fail", 80)` like `gSurfaceTrace`, with a static counter). Nothing else changes (not the trace of the first 40 calls). Build into the tree `~/a52-build/xnu-bscale` (existing; `kernel/assemble.sh --update` if it accepts, else the same procedure as the previous build there); the kernel is `~/a52-build/xnu-bscale/BUILD/obj/mach.development.bcm2837`. Acceptance: it builds, and `strings` shows `surf_fail` and `MiniIOSurface: FAIL`.
+### B. SpringBoard bounce library and the small image (files: new `darwin/userland/bounce_springboard.c`; a line in `darwin/userland/inj26.sh` next to the sampler line)
+`libhakios-bounce.dylib` (install name `/hakios/lib/libhakios-bounce.dylib`, libSystem only). A constructor starts a detached pthread and returns. The thread: opens `/dev/console` (`O_WRONLY|O_NOCTTY`) per line; writes `hakios-bounce: loaded pid <pid>, bounce at +<N> s` (N from env `HAKIOS_BOUNCE_AFTER`, default 200 s of process uptime); every 30 s writes `hakios-bounce: pid <pid> up <s> s` (uptime from `clock_gettime(CLOCK_MONOTONIC)` minus the value at load, so timer drift shows); when uptime reaches N: if the marker file `/private/var/tmp/hakios-bounced` exists, write `hakios-bounce: already bounced, stay` and end; else create the marker (`open O_CREAT|O_WRONLY 0644`, close), write `hakios-bounce: killing pid <pid>`, and `kill(getpid(), SIGKILL)`. The sleep is a loop of `usleep(1000000)` and an uptime check, never one long sleep. Small image: tree `~/a52-build/rootfs/real-tree-log12` = copy of `real-tree-log11` (which has the Debug logging plists) plus `lib/libhakios-bounce.dylib` (mode 755) and the line `/hakios/lib/libhakios-bounce.dylib SpringBoard` appended to `etc/inject.conf`; `/private/var/tmp` must exist and be writable by SpringBoard (uid 501) in the running system: check `etc/var.skel` and add a `d` line if it has none (`d|f MODE UID GID DEST`), and check that the SpringBoard job in the image's job cache has `KeepAlive` (report; do not change it). Image `~/a52-build/obj/hakios-root16.apfs` (`tools/apfs/mkapfs.py -o OUT hakios=TREE`). Acceptance: library builds without warnings, `file` says arm64e Mach-O after `pac_strip` and `ldid -S`; the image packs.
+### C. Loader: `devfused=1` (files: `arch/arm64/boot/src/run.c`, `Documentation/boot-args.md`)
+Spec 021 stage 2. A boot argument `devfused=1` (parsed from `pi.cmdline` like `battery=1` at `run.c:166`: preceded by start or a space, value `1`) sets the `/chosen` properties to `certificate-production-status` 0, `effective-production-status-ap` 0, `certificate-security-mode` 1, `effective-security-mode-ap` 1 (unchanged) and adds `effective-security-mode-sep` 1; without it every property stays as it is now. Add one row to `Documentation/boot-args.md`. Build the loader with `arch/arm64/boot/build.sh`, then the boot image with `a52q-working.sh KERNEL RAMDISK ~/a52-build/mu36-pack OUT` (read the script for the arguments; use the kernel of item A if present, else `xnu-trace`'s) to `~/a52-build/boot-m1-devfused.img`. Do NOT flash. Acceptance: loader builds clean; the image exists; `strings` of the loader shows `devfused=`.
+### D. The combined boot (me, after A, B, C; the user puts the phone in download mode once, for the flash of C)
+1. Flash `boot-m1-devfused.img` (user in download mode, then reboot into the loader).
+2. One boot, about 7 minutes: kernel A, `hakios-root16.apfs`, system image `system26-m3`, args `identity=SEED devfused=1 fb_bscale=65536 exec_env=SpringBoard,backboardd,com.apple.datamigrator,usermanagerd,lsd,runningboardd,PosterBoard,CommCenter:OS_ACTIVITY_DT_MODE=1`, screenshots at 3, 5 and 6.5 minutes (the first-launch logo, the second SpringBoard's result).
+3. Read: `MiniIOSurface: FAIL` lines (which selectors fail for SpringBoard), `hakios-bounce:` lines (does the timer behave, does it kill), `Sustaining the boot overlay` and any dismissal after the second SpringBoard start, `MobileActivation says the device is`, and whether the screen changed.
+
+## Acceptance for the batch
+Each of A, B and C meets its acceptance; D produces, from one boot, an answer for each: the failing surface selectors (or none), whether a bounced SpringBoard releases the overlay, and the activation state.
+
+## Risks and rollback
+A: log volume (capped by `surf_fail`). B: the kill only happens once (marker); a second boot of the same ramdisk starts without the marker because `/private/var` is rebuilt each boot from the small image (verify in D by the `loaded pid` line appearing without `already bounced`). C: the loader is flashed: rollback `~/a52-build/boot-m0b.img` (previous loader) or the stock `~/Downloads/A52 ROM/boot.img`; devfused is opt-in.
+
+## Boot args
+`surf_fail=N` (new), `devfused=1` (new), `fb_bscale=N` (existing; default now 65536).
+
+## Steps needing explicit permission
+Build, boot, install: given for M1. The flash of C needs the user to put the phone in download mode. No push.
+
+## Data hygiene
+No identity, serial or key material in the library, the logs of the spec or the loader change. The identity seed stays in `~/.config/hakios/identity/`.
+
+## Status log
+- 2026-12-01: spec drafted; A, B and C started in parallel.
+
+## Result of the combined boot (2026-12-01; flash of `boot-m1-devfused.img` done, runs `staged-e26`, `snap-e27-*`)
+- **C, devfused:** the loader printed `devfused=1: device tree says dev-fused and undemoted ...`. Activation state not shown: no `MobileActivation says ...` line in either state (it was not printed in recent runs at all), so unverified.
+- **A, surfaces:** 11 `MiniIOSurface: FAIL` lines in a whole run, only two selectors: 9 (`SetValue`, structure 52/60/68 in, 4 out -> 0xe00002c2, bad argument; backboardd 8x, SpringBoard 1x) and 27 (`SetBulkAttachments`, 160 in -> 0xe00002f0; backboardd 4x). No create/lock/map call fails. So the CoreGraphics `invalid context 0x0` lines are not caused by a failed surface allocation; they come with zero-sized view bounds (widgets {0, 0}) at the time.
+- **B, bounce:** the thread printed `loaded pid 31, bounce at +200 s`, then `up 32`, `90`, `121`, `151 s` (the first gap: the thread ran 58 s late) and nothing after: it never reached +200 s, so there was no kill. From about 180 to 244 s of guest time no userland process writes any line any more, in every run; the kernel goes on (live snapshots every 60 s: size constant at the log's 1.25 MB ring, lines still grow by about 14 a minute, all of them the kernel's five-second frame statistics).
+- **The display keeps being driven:** the frame statistic is printed from the swap path (`MiniIOMobileFramebuffer.cpp:1955-1968`, every five seconds in which something was drawn): 120 frames in 5 s (24 a second) all through the silent part, each costing `41070 us` in the driver, a frame period of 42 ms. If that time is spent running (not sleeping) it is 98 % of the one core, and SpringBoard's threads (the bounce thread among them) would be starved. Unverified: no per-process CPU figure exists yet.
+
+## E. Kernel "top" (new, spec before code)
+Objective: tell, from the loader log, who uses the one core and how much memory is free, so that "silent" can be told from "starved" from "waiting".
+Design: a boot argument `ktop=N` (seconds, default 0 = off; `TUNABLE(uint32_t, gKtop, "ktop", 0)` read in `hakios_*_init` style like the neighbours). A kernel thread, started from `drivers/board/drivers.c` (next to the other `hakios_..._init()` calls; its function lives in `drivers/board/log.c`, which already holds `loader_log_line`/`hakios_tl`, so no new file and no change of the build list), wakes every N seconds and writes through `loader_log_line` one block: `ktop: free <vm_page_free_count> pages, wired <vm_page_wire_count>, t=<s since boot>`, then up to 8 lines, the processes with the largest CPU time since the previous block, each `ktop:   <name>[<pid>] cpu +<ms> (total <ms>) threads <n> res <MB>`, where cpu is user plus system time of the task (`task_info(task, TASK_ABSOLUTETIME_INFO, ...)` in absolute time, converted to ms), processes from `proc_iterate(PROC_ALLPROCLIST | PROC_NOWAIT, ...)` with `proc_task()` and `proc_name()`, thread count from `get_task_numactivethreads` (or the nearest KPI in the tree), resident from `get_task_resident_size`. Find the exact KPIs in the XNU source tree `~/a52-build/xnu-src-clone` (headers `bsd/sys/proc_internal.h`, `osfmk/kern/task.h`, `osfmk/vm/vm_page.h`); use only what compiles in the tree. The per-process previous totals: a static array of 64 entries (pid, total).
+Files: `drivers/board/log.c` (and `log.h` if the start function needs a declaration), `drivers/board/drivers.c` (one call). Build into `~/a52-build/xnu-bscale` as before (`kernel/assemble.sh --update`, then `XNU_SRC=... bash kernel/build.sh`).
+Acceptance: it builds; `strings` shows `ktop:` and the `ktop` boot argument; a run with `ktop=5` shows the blocks in the loader log. Boot arg: `ktop=N`. Rollback: the previous kernel `~/a52-build/mach.development.bcm2837.before-bscale`, and without `ktop` nothing runs.
