@@ -122,7 +122,7 @@ static const struct adreno_board_profile *gpu_profile;
 #define FW_ZAP_MDT              (gpu_profile ? gpu_profile->zap_mdt : "a660_zap.mdt")
 
 static uint32_t last_step, skip_steps, pause_ms = 2200, fine, watch_seconds = 20;
-#define ADRENO_GEN1_LAST_STEP 17 /* raised by each stage of spec 034 section 3: G2 (step 3, reads) 2 to 3; G3a (step 4, CX switch) 3 to 4; G3b (step 5, clocks) 4 to 5; G4 (steps 6-9, reads of the GMU, RSCC and SMMU) 5 to 9; G5 (step 10, two words of the GMU's data memory) 9 to 10; G6a (step 11, TrustZone is asked which calls exist) 10 to 11; G6 (step 12, the zap shader's signature to TrustZone) 11 to 12; G7a (steps 13-14: the legacy GMU's raw firmware into its code and data memory, no GMU memory or SMMU yet; spec 044) 12 to 14; G7b (step 15 on a legacy GMU: only the RSCC program is written, the processor stays in reset; spec 044) 14 to 15; G7e (step 16 on a legacy GMU: every start register written, the HFI v1 table in memory, the processor still in reset; spec 044) 15 to 16; G7f (the release) at the same cap; G7g (step 17 on a legacy GMU: the first HFI messages, INIT and FW_VERSION) 16 to 17; G8a (step 17 on a legacy GMU: also PERF_TABLE v1, BW_TABLE and TEST, and reads of the mailbox; spec 045) at the same cap */
+#define ADRENO_GEN1_LAST_STEP 18 /* raised by each stage of spec 034 section 3: G2 (step 3, reads) 2 to 3; G3a (step 4, CX switch) 3 to 4; G3b (step 5, clocks) 4 to 5; G4 (steps 6-9, reads of the GMU, RSCC and SMMU) 5 to 9; G5 (step 10, two words of the GMU's data memory) 9 to 10; G6a (step 11, TrustZone is asked which calls exist) 10 to 11; G6 (step 12, the zap shader's signature to TrustZone) 11 to 12; G7a (steps 13-14: the legacy GMU's raw firmware into its code and data memory, no GMU memory or SMMU yet; spec 044) 12 to 14; G7b (step 15 on a legacy GMU: only the RSCC program is written, the processor stays in reset; spec 044) 14 to 15; G7e (step 16 on a legacy GMU: every start register written, the HFI v1 table in memory, the processor still in reset; spec 044) 15 to 16; G7f (the release) at the same cap; G7g (step 17 on a legacy GMU: the first HFI messages, INIT and FW_VERSION) 16 to 17; G8a (step 17 on a legacy GMU: also PERF_TABLE v1, BW_TABLE and TEST, and reads of the mailbox; spec 045) at the same cap; G8b (step 18 on a legacy GMU: the first reads of GBIF and its halt handshake, 3D core off) 17 to 18 */
 static uint32_t step;                   /* the one being performed */
 static uint32_t speed_bin;              /* which of the GPUs of this kind the fuses say this is (step 2) */
 static uint32_t newest_step;            /* the highest one asked for: the one that has not been seen to work */
@@ -2091,6 +2091,7 @@ static bool gmu_pdc_look(void);
 static bool gmu_pdc_legacy(void);
 static bool gmu_start_legacy(void);
 static void gmu_force_off_legacy(void);
+static bool gbif_probe_legacy(void);
 
 /*
  * Everything the vendor's driver writes before it lets the processor go (a6xx_gmu_register_config,
@@ -3266,6 +3267,9 @@ step_core_space(void)
 	uint32_t stream1 = 1, private = 0;
 	uint64_t kernels;
 
+	if (GEN1) {
+		return gbif_probe_legacy();     /* (G8b: the legacy GMU's step 18 is, so far, the first look at the bus interface) */
+	}
 	if (!cx_ready() || !core_is_on) {
 		return false;
 	}
@@ -3800,6 +3804,49 @@ core_bus_halt(bool for_good)
 		wr(gbif.base + GBIF_HALT, 0);
 	}
 	return acknowledged;
+}
+
+/*
+ * The first access to the 3D core's block on this phone, and the least that can be done in it: the bus interface (GBIF,
+ * the 3D block + 0x3c00 words) is read and put through the halt handshake with the 3D core OFF (spec 045, G8b). Whether
+ * it answers with GX off is not known: if it does not, the watchdog names it. `halt` is written back to 0 whatever came.
+ */
+static bool
+gbif_probe_legacy(void)
+{
+	bool first, second;
+	uint32_t ack;
+
+	if (!cx_ready()) {
+		return false;
+	}
+	announce("first access to the 3D core's block: read its bus interface (GBIF), halt its client and arbiter, wait for the "
+	    "acknowledgements, release; the 3D core is off");
+	if (get(&gpucc, "gx_gdscr", GPUCC_GX_GDSCR) & GDSC_POWER_ON) {
+		printf("adreno: %u: THE 3D CORE HAS POWER: not touching its bus interface here\n", step);
+		return false;
+	}
+	get(&gbif, "halt (the first read of the 3D core's block)", GBIF_HALT);
+	get(&gbif, "halt_ack", GBIF_HALT_ACK);
+	get(&gbif, "scache_cntl0", GBIF_SCACHE_CNTL0);
+	put(&gbif, "halt (client)", GBIF_HALT, 1);
+	first = wait_for(&gbif, GBIF_HALT_ACK, 1, 1, 100);
+	get(&gbif, "halt_ack (client halted)", GBIF_HALT_ACK);
+	put(&gbif, "halt (arbiter)", GBIF_HALT, 2);
+	second = wait_for(&gbif, GBIF_HALT_ACK, 2, 2, 100);
+	ack = get(&gbif, "halt_ack (both halted)", GBIF_HALT_ACK);
+	put(&gbif, "halt (released)", GBIF_HALT, 0);
+	get(&gbif, "halt, after the release", GBIF_HALT);
+	get(&gbif, "halt_ack, after the release", GBIF_HALT_ACK);
+	if (!first || !second || (ack & 3) != 3) {
+		printf("adreno: %u: the bus interface does not acknowledge its halt (client %u, arbiter %u, ack %#x)\n", step, first,
+		    second, ack);
+		return false;
+	}
+	get(&gpucc, "gx_gdscr", GPUCC_GX_GDSCR);
+	printf("adreno: %u: THE 3D CORE'S BUS INTERFACE ANSWERS WITH THE 3D CORE OFF: halted and released, acknowledgement %#x\n",
+	    step, ack);
+	return true;
 }
 
 static bool core_stuck;                 /* the 3D core has not finished what it was given, and is not waited for */
