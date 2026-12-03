@@ -122,7 +122,7 @@ static const struct adreno_board_profile *gpu_profile;
 #define FW_ZAP_MDT              (gpu_profile ? gpu_profile->zap_mdt : "a660_zap.mdt")
 
 static uint32_t last_step, skip_steps, pause_ms = 2200, fine, watch_seconds = 20;
-#define ADRENO_GEN1_LAST_STEP 15 /* raised by each stage of spec 034 section 3: G2 (step 3, reads) 2 to 3; G3a (step 4, CX switch) 3 to 4; G3b (step 5, clocks) 4 to 5; G4 (steps 6-9, reads of the GMU, RSCC and SMMU) 5 to 9; G5 (step 10, two words of the GMU's data memory) 9 to 10; G6a (step 11, TrustZone is asked which calls exist) 10 to 11; G6 (step 12, the zap shader's signature to TrustZone) 11 to 12; G7a (steps 13-14: the legacy GMU's raw firmware into its code and data memory, no GMU memory or SMMU yet; spec 044) 12 to 14; G7b (step 15 on a legacy GMU: only the RSCC program is written, the processor stays in reset; spec 044) 14 to 15 */
+#define ADRENO_GEN1_LAST_STEP 16 /* raised by each stage of spec 034 section 3: G2 (step 3, reads) 2 to 3; G3a (step 4, CX switch) 3 to 4; G3b (step 5, clocks) 4 to 5; G4 (steps 6-9, reads of the GMU, RSCC and SMMU) 5 to 9; G5 (step 10, two words of the GMU's data memory) 9 to 10; G6a (step 11, TrustZone is asked which calls exist) 10 to 11; G6 (step 12, the zap shader's signature to TrustZone) 11 to 12; G7a (steps 13-14: the legacy GMU's raw firmware into its code and data memory, no GMU memory or SMMU yet; spec 044) 12 to 14; G7b (step 15 on a legacy GMU: only the RSCC program is written, the processor stays in reset; spec 044) 14 to 15; G7e (step 16 on a legacy GMU: every start register written, the HFI v1 table in memory, the processor still in reset; spec 044) 15 to 16 */
 static uint32_t step;                   /* the one being performed */
 static uint32_t speed_bin;              /* which of the GPUs of this kind the fuses say this is (step 2) */
 static uint32_t newest_step;            /* the highest one asked for: the one that has not been seen to work */
@@ -2054,6 +2054,9 @@ step_gmu_firmware(void)
 #define GMU_HFI_CTRL_INIT       GMU_WORD(0x5186)
 #define GMU_GMU2HOST_INTR_CLR   GMU_WORD(0x5191)
 #define GMU_GMU2HOST_INTR_INFO  GMU_WORD(0x5192)        /* bit 0: a message for us; bit 31: the 3D core is ours */
+#define GMU_GMU2HOST_INTR_MASK  GMU_WORD(0x5193)
+#define GMU_AO_HOST_INTERRUPT_CLR GMU_WORD(0x9304)      /* a6xx_gmu.xml */
+#define GMU_AO_HOST_INTERRUPT_MASK GMU_WORD(0x9306)
 #define GMU_HOST2GMU_INTR_SET   GMU_WORD(0x5194)        /* bit 0: a message for the GMU; bit 30, 31: see step 17 */
 #define GMU_RSCC_CONTROL_REQ    GMU_WORD(0x9307)
 #define GMU_AO_AHB_FENCE_CTRL   GMU_WORD(0x9310)
@@ -2080,6 +2083,7 @@ static volatile struct hfi_table *hfi;  /* the uncached view */
 static bool gmu_rscc_legacy(void);
 static bool gmu_pdc_look(void);
 static bool gmu_pdc_legacy(void);
+static bool gmu_start_legacy(void);
 
 /*
  * Everything the vendor's driver writes before it lets the processor go (a6xx_gmu_register_config,
@@ -2403,11 +2407,122 @@ gmu_pdc_legacy(void)
 	return true;
 }
 
+/*
+ * The legacy GMU's start, rehearsed (Linux a6xx_gmu_fw_start and a6xx_hfi_start_v1's table; vendor's a6xx_gmu_register_config
+ * and a6xx_gmu_power_config; spec 044 sections 3.4 and 3.7, G7e): the interrupts masked, the message table (HFI v1, two
+ * queues) in memory, and every register the firmware reads at its start written and read back. The processor is NOT
+ * released (cm3_sysreset stays 1): G7f adds that one thing. Nothing of the 3D core is touched.
+ */
+static bool
+gmu_start_legacy(void)
+{
+	static const struct {
+		const char *name;
+		uint32_t offset, value, mask;   /* mask: the bits that read back (G7e: the cache and bus configuration reads 0, bit 14 of cm3_cfg is not kept) */
+	} registers[] = {
+		{ "general_7", GMU_GENERAL_7, 1, 0xffffffff },
+		{ "cm3_fw_init_result", GMU_CM3_FW_INIT_RESULT, 0, 0xffffffff },
+		{ "cm3_boot_config", GMU_CM3_BOOT_CONFIG, 2, 0xffffffff },
+		{ "hfi_qtbl_addr", GMU_HFI_QTBL_ADDR, GMU_GEN1_HFI_ADDRESS, 0xffffffff },
+		{ "hfi_qtbl_info", GMU_HFI_QTBL_INFO, 1, 0xffffffff },
+		{ "ahb_fence_range_0", GMU_AHB_FENCE_RANGE_0, 1u << 31 | (0xa << 2) << 18 | 0x8a0, 0xffffffff },
+		{ "cm3_cfg", GMU_CM3_CFG, 0x4052, 0x3fff },
+		{ "pwr_col_cp_resp", GMU_PWR_COL_CP_RESP, 0, 0xffffffff },
+		{ "pwr_col_cp_msg", GMU_PWR_COL_CP_MSG, GMU_GEN1_LOG_ADDRESS | (GMU_GEN1_BUFFER_SIZE / 4096 - 1), 0xffffffff },
+		{ "sys_bus_config", GMU_SYS_BUS_CONFIG, 1, 0 },
+		{ "icache_config", GMU_ICACHE_CONFIG, 1, 0 },
+		{ "dcache_config", GMU_DCACHE_CONFIG, 1, 0 },
+		{ "pwr_col_inter_frame_ctrl", GMU_PWR_COL_INTER_FRAME_CTRL, 0x9c40400, 0xffffffff },
+	};
+	uint32_t wrong = 0;
+
+	if (!cx_ready() || !gmu_space_is_on || !rsc_awake) {
+		printf("adreno: %u: needs CX, the GMU's SMMU stream and the awake RPMh channel: steps 4, 13 and 15\n", step);
+		return false;
+	}
+	announce("rehearse the legacy GMU's start: its interrupts masked, the message table (HFI v1: two queues) in memory, "
+	    "every start register written and read back; its processor stays in reset");
+	if (get(&gmu, "cm3_sysreset", GMU_CM3_SYSRESET) != 1) {
+		printf("adreno: %u: the GMU's processor is not held in reset: not configuring it while it runs\n", step);
+		return false;
+	}
+	if (rdw(&rscc, RSCC_RSC_STATUS0_DRV0) & RSCC_ASLEEP) {
+		printf("adreno: %u: the GMU's RPMh channel is asleep: not configuring\n", step);
+		return false;
+	}
+	if (get(&gpucc, "gx_gdscr", GPUCC_GX_GDSCR) & GDSC_POWER_ON) {
+		printf("adreno: %u: THE 3D CORE HAS POWER: not configuring the GMU\n", step);
+		return false;
+	}
+	hfi = (volatile struct hfi_table *)block_uncached(&gmu_hfi);
+	if (hfi == NULL) {
+		printf("adreno: %u: the page for the messages is not in one piece\n", step);
+		return false;
+	}
+	hfi->version = 0;
+	hfi->words = 6 + 2 * 12;                /* the header and two queue headers, in words (the vendor's way) */
+	hfi->first_queue = 6;
+	hfi->queue_words = sizeof(struct hfi_queue) / 4;
+	hfi->queues = hfi->active_queues = 2;
+	for (unsigned i = 0; i < 2; i++) {
+		hfi->queue[i].status = 1;
+		hfi->queue[i].start = GMU_GEN1_HFI_ADDRESS + 0x1000 * (i + 1);
+		hfi->queue[i].type = 10u << 8 | (i == 0 ? 0u : 4u);
+		hfi->queue[i].words = HFI_QUEUE_WORDS;
+		hfi->queue[i].message_words = 0;
+		hfi->queue[i].unused[0] = 0;    /* dropped */
+		hfi->queue[i].unused[1] = 1;    /* rx_wm */
+		hfi->queue[i].unused[2] = 1;    /* tx_wm */
+		hfi->queue[i].unused[3] = 1;    /* rx_request */
+		hfi->queue[i].unused[4] = 0;    /* tx_request */
+		hfi->queue[i].read = hfi->queue[i].write = 0;
+	}
+	to_memory((vm_offset_t)hfi, gmu_hfi.size);
+	printf("adreno: %u: the message table: version %u, %u words, %u queues (ids %u and %u), at the GMU's %#x\n", step,
+	    hfi->version, hfi->words, hfi->queues, hfi->queue[0].type & 0xff, hfi->queue[1].type & 0xff, GMU_GEN1_HFI_ADDRESS);
+
+	put(&gmu, "ao_host_interrupt_clr", GMU_AO_HOST_INTERRUPT_CLR, 0xffffffff);
+	put(&gmu, "ao_host_interrupt_mask", GMU_AO_HOST_INTERRUPT_MASK, 0xffffffff);
+	put(&gmu, "gmu2host_intr_clr", GMU_GMU2HOST_INTR_CLR, 0xffffffff);
+	put(&gmu, "gmu2host_intr_mask", GMU_GMU2HOST_INTR_MASK, 0xffffffff);
+	for (unsigned i = 0; i < sizeof(registers) / sizeof(registers[0]); i++) {
+		put(&gmu, registers[i].name, registers[i].offset, registers[i].value);
+	}
+	put(&gmu, "hfi_sfr_addr", GMU_HFI_SFR_ADDR, GMU_CHIP);
+	set(&gmu, "rpmh_ctrl", GMU_RPMH_CTRL, GMU_RPMH_CTRL_ALL);
+
+	for (unsigned i = 0; i < sizeof(registers) / sizeof(registers[0]); i++) {
+		/* (the processor is in reset, so even the result and response registers, which the firmware writes when it runs, read back as written) */
+		if ((get(&gmu, registers[i].name, registers[i].offset) & registers[i].mask) != (registers[i].value & registers[i].mask)) {
+			wrong++;
+		}
+	}
+	if (get(&gmu, "hfi_sfr_addr", GMU_HFI_SFR_ADDR) != GMU_CHIP) {
+		wrong++;
+	}
+	if ((get(&gmu, "rpmh_ctrl", GMU_RPMH_CTRL) & GMU_RPMH_CTRL_ALL) != GMU_RPMH_CTRL_ALL) {
+		wrong++;
+	}
+	get(&gmu, "ao_host_interrupt_mask", GMU_AO_HOST_INTERRUPT_MASK);
+	get(&gmu, "gmu2host_intr_mask", GMU_GMU2HOST_INTR_MASK);
+	get(&gmu, "cm3_sysreset", GMU_CM3_SYSRESET);
+	if (wrong) {
+		printf("adreno: %u: %u of the start registers do not read back as written\n", step, wrong);
+		return false;
+	}
+	printf("adreno: %u: THE LEGACY GMU IS SET UP FOR ITS START: %u registers and the message table written, read back; its "
+	    "processor is still in reset\n", step, (unsigned)(sizeof(registers) / sizeof(registers[0])) + 6);     /* (+ the four interrupt registers, the SFR address and the RPMh control) */
+	return true;
+}
+
 static bool
 step_gmu_queues(void)
 {
 	static const uint32_t program[5] = { 0xeaaae5a0, 0xe1a1ebab, 0xa2e0a581, 0xecac82e2, 0x0020edad };
 
+	if (GEN1) {
+		return gmu_start_legacy();      /* (G7e: the legacy GMU's step 16: everything set up for its start, but the processor is not released yet) */
+	}
 	if (!cx_ready() || !gmu_runs) {
 		return false;
 	}
