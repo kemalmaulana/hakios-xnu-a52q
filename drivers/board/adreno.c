@@ -125,7 +125,7 @@ static const struct adreno_board_profile *gpu_profile;
 
 static uint32_t last_step, skip_steps, pause_ms = 2200, fine, watch_seconds = 20;
 static uint32_t adreno_gx;              /* boot-arg adreno_gx=1: the boot request to the legacy GMU (spec 045 G8d) */
-#define ADRENO_GEN1_LAST_STEP 18 /* raised by each stage of spec 034 section 3: G2 (step 3, reads) 2 to 3; G3a (step 4, CX switch) 3 to 4; G3b (step 5, clocks) 4 to 5; G4 (steps 6-9, reads of the GMU, RSCC and SMMU) 5 to 9; G5 (step 10, two words of the GMU's data memory) 9 to 10; G6a (step 11, TrustZone is asked which calls exist) 10 to 11; G6 (step 12, the zap shader's signature to TrustZone) 11 to 12; G7a (steps 13-14: the legacy GMU's raw firmware into its code and data memory, no GMU memory or SMMU yet; spec 044) 12 to 14; G7b (step 15 on a legacy GMU: only the RSCC program is written, the processor stays in reset; spec 044) 14 to 15; G7e (step 16 on a legacy GMU: every start register written, the HFI v1 table in memory, the processor still in reset; spec 044) 15 to 16; G7f (the release) at the same cap; G7g (step 17 on a legacy GMU: the first HFI messages, INIT and FW_VERSION) 16 to 17; G8a (step 17 on a legacy GMU: also PERF_TABLE v1, BW_TABLE and TEST, and reads of the mailbox; spec 045) at the same cap; G8b (step 18 on a legacy GMU: the first reads of GBIF and its halt handshake, 3D core off) 17 to 18 */
+#define ADRENO_GEN1_LAST_STEP 20 /* raised by each stage of spec 034 section 3: G2 (step 3, reads) 2 to 3; G3a (step 4, CX switch) 3 to 4; G3b (step 5, clocks) 4 to 5; G4 (steps 6-9, reads of the GMU, RSCC and SMMU) 5 to 9; G5 (step 10, two words of the GMU's data memory) 9 to 10; G6a (step 11, TrustZone is asked which calls exist) 10 to 11; G6 (step 12, the zap shader's signature to TrustZone) 11 to 12; G7a (steps 13-14: the legacy GMU's raw firmware into its code and data memory, no GMU memory or SMMU yet; spec 044) 12 to 14; G7b (step 15 on a legacy GMU: only the RSCC program is written, the processor stays in reset; spec 044) 14 to 15; G7e (step 16 on a legacy GMU: every start register written, the HFI v1 table in memory, the processor still in reset; spec 044) 15 to 16; G7f (the release) at the same cap; G7g (step 17 on a legacy GMU: the first HFI messages, INIT and FW_VERSION) 16 to 17; G8a (step 17 on a legacy GMU: also PERF_TABLE v1, BW_TABLE and TEST, and reads of the mailbox; spec 045) at the same cap; G8b (step 18 on a legacy GMU: the first reads of GBIF and its halt handshake, 3D core off) 17 to 18; G8c, G8d, G8f at the same cap; G8g (step 20 on a legacy GMU: the A618's registers, the microcode start and CP_ME_INIT; step 19 is refused here) 18 to 20 */
 static uint32_t step;                   /* the one being performed */
 static uint32_t speed_bin;              /* which of the GPUs of this kind the fuses say this is (step 2) */
 static uint32_t newest_step;            /* the highest one asked for: the one that has not been seen to work */
@@ -2098,6 +2098,7 @@ static void gmu_force_off_legacy(void);
 static bool gbif_probe_legacy(void);
 static bool core_space_legacy(void);
 static bool gpu_set_legacy(void);
+static bool core_start_legacy(void);
 static struct block gpu;                /* (defined with its registers further down) */
 static bool gmu_boot_oob_legacy(void);
 static void gmu_slumber_legacy(void);
@@ -3542,6 +3543,11 @@ step_zap_load(void)
 	volatile uint8_t *memory;
 	uint64_t size = 0, header = 0, answer = ~0ull;
 
+	if (GEN1) {
+		/* (the zap shader of a legacy GMU is G8h, spec 045: this code is the A660 family's, with the other phone's memory) */
+		printf("adreno: %u: the zap shader is not loaded on a legacy GMU yet\n", step);
+		return true;
+	}
 	if (!cx_ready() || !core_is_on) {
 		return false;
 	}
@@ -3603,6 +3609,94 @@ step_zap_load(void)
 
 /* ---- step 20: the 3D core's registers, its command processor started, its first command ------------------- */
 
+/*
+ * THE FIRST WRITES TO THE 3D CORE, and its command processor started (spec 045 section 3.6, G8g): Linux's hw_init for an
+ * A618 (a6xx_gpu.c; the A660 list of step_core_start is not it: the memory bus QoS, the ROQ thresholds, the primitive FIFO,
+ * the LPAC FIFO, the chicken register, APRIV and the Mesa ECO value are left out or changed), the microcode's version
+ * checked first as Linux does (a6xx_ucode_check_version for a630_sqe.fw), then the processor started and its first
+ * command, "initialize", run. No zap shader (G8h): the core stays in its secure mode, in which Linux runs CP_ME_INIT.
+ * No clock gating, no CP protection, no UBWC: nothing here draws.
+ */
+static bool
+core_start_legacy(void)
+{
+	static const uint32_t address_modes[] = { 0x0842, 0x0c01, 0x8601, 0x8e05, 0x9e01, 0xbe05, 0xa601, 0x9601, 0x0e00, 0xae01,
+		                                  0xb601, 0xf810 };
+	const volatile uint32_t *microcode = (const volatile uint32_t *)core_sqe.memory;
+
+	if (!cx_ready() || !gx_booted || !core_is_on || !core_space_is_on) {
+		printf("adreno: %u: needs the 3D core powered and held (adreno_gx=1), and its SMMU context: steps 16 and 18\n", step);
+		return false;
+	}
+	/* (a630_sqe.fw: a patched build says so in the low nibble of its first word, else version 1.90 or later; only the verdict is printed) */
+	if (!((((microcode[0] & 0xf) == 0xa) && (microcode[2] & 0xf) >= 1) || (microcode[0] & 0xfff) >= 0x190)) {
+		printf("adreno: %u: the microcode is TOO OLD (Linux refuses it): the command processor is not started\n", step);
+		return false;
+	}
+	printf("adreno: %u: the microcode passes Linux's version check\n", step);
+	announce("G8g, THE FIRST WRITES TO THE 3D CORE: its registers as Linux's hw_init for an A618 sets them (no clock gating, no "
+	    "protection, no UBWC)");
+	put(&gbif, "halt", GBIF_HALT, 0);
+	put(&gpu, "rbbm_gbif_halt", RBBM_GBIF_HALT, 0);
+	put(&gpu, "rbbm_secvid_tsb_cntl", RBBM_SECVID_TSB_CNTL, 0);
+	put64(&gpu, "rbbm_secvid_tsb_trusted_base", RBBM_SECVID_TSB_TRUSTED_BASE, 0);
+	put(&gpu, "rbbm_secvid_tsb_trusted_size", RBBM_SECVID_TSB_TRUSTED_SIZE, 0);
+	for (unsigned i = 0; i < sizeof(address_modes) / sizeof(address_modes[0]); i++) {
+		put(&gpu, "address mode: 64 bits", GPU_WORD(address_modes[i]), 1);
+	}
+	put(&gpu, "rbbm_vbif_client_qos_cntl", GPU_WORD(0x0010), 3);
+	put(&gpu, "rbbm_perfctr_gpu_busy_masked", RBBM_PERFCTR_GPU_BUSY_MASKED, 0xffffffff);
+	put64(&gpu, "uche_write_range_max", UCHE_WRITE_RANGE_MAX, 0x0001ffffffffffc0ull);
+	put64(&gpu, "uche_trap_base", UCHE_TRAP_BASE, 0x0001fffffffff000ull);
+	put64(&gpu, "uche_write_thru_base", UCHE_WRITE_THRU_BASE, 0x0001fffffffff000ull);
+	put(&gpu, "uche_filter_cntl", UCHE_FILTER_CNTL, 0x804);
+	put(&gpu, "uche_cache_ways", UCHE_CACHE_WAYS, 0x4);
+	put(&gpu, "cp_roq_thresholds_2", CP_ROQ_THRESHOLDS_2, 0x010000c0);
+	put(&gpu, "cp_roq_thresholds_1", CP_ROQ_THRESHOLDS_1, 0x8040362c);
+	put(&gpu, "cp_mem_pool_size", CP_MEM_POOL_SIZE, 128);
+	put(&gpu, "pc_dbg_eco_cntl", PC_DBG_ECO_CNTL, gpu_profile->primitive_fifo);
+	put(&gpu, "cp_ahb_cntl", CP_AHB_CNTL, 1);
+	put(&gpu, "rbbm_perfctr_cntl", RBBM_PERFCTR_CNTL, 1);
+	put(&gpu, "rbbm_interface_hang_int_cntl", RBBM_INTERFACE_HANG_INT_CNTL, 1u << 30 | gpu_profile->hang_cycles);
+	put(&gpu, "uche_client_pf", UCHE_CLIENT_PF, 1u << 7 | 1);
+	put64(&gpu, "cp_sqe_instr_base", CP_SQE_INSTR_BASE, CORE_SQE_ADDRESS);
+	put64(&gpu, "cp_rb_base", CP_RB_BASE, CORE_RING_ADDRESS);
+	put(&gpu, "cp_rb_cntl", CP_RB_CNTL, CP_RB_CNTL_VALUE);
+	get(&gpu, "cp_sqe_instr_base", CP_SQE_INSTR_BASE);
+	get(&gpu, "cp_rb_base", CP_RB_BASE);
+	get(&gpu, "cp_rb_cntl", CP_RB_CNTL);
+	get(&gpu, "rbbm_status", RBBM_STATUS);
+
+	announce("start the 3D core's command processor");
+	core_runs = true;
+	put(&gpu, "cp_sqe_cntl", CP_SQE_CNTL, 1);
+	sleep_ms(20);
+	printf("adreno: %u: alive after it; status %#x, interrupts %#x, command processor: fault %#x, interrupts %#x, "
+	    "protection %#x, ring read up to %u\n", step, rd(gpu.base + RBBM_STATUS), rd(gpu.base + RBBM_INT_0_STATUS),
+	    rd(gpu.base + CP_HW_FAULT), rd(gpu.base + CP_INTERRUPT_STATUS), rd(gpu.base + CP_PROTECT_STATUS),
+	    rd(gpu.base + CP_RB_RPTR));
+	get(&smmu, "sgfsr", SMMU_SGFSR);
+	if (space_faulted(&core_space)) {
+		return false;
+	}
+
+	announce("give the 3D core its first command, \"initialize\"");
+	ring_command(CP_ME_INIT, 8);            /* a6xx_cp_init */
+	ring(0x0000002f);
+	ring(0x00000003);                       /* several hardware contexts */
+	ring(0x20000000);                       /* error detection */
+	ring(0);
+	ring(0);
+	ring(0);
+	ring(0);
+	ring(0);
+	if (!ring_run("initialize its command processor")) {
+		return false;
+	}
+	printf("adreno: %u: THE 3D CORE TAKES COMMANDS\n", step);
+	return true;
+}
+
 static bool
 step_core_start(void)
 {
@@ -3610,6 +3704,9 @@ step_core_start(void)
 		                                  0xb601, 0xf810 };
 	uint32_t blind = 0;
 
+	if (GEN1) {
+		return core_start_legacy();     /* (G8g) */
+	}
 	if (!cx_ready() || !core_is_on || !core_space_is_on) {
 		return false;
 	}
