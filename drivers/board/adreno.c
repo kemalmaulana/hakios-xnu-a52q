@@ -122,7 +122,7 @@ static const struct adreno_board_profile *gpu_profile;
 #define FW_ZAP_MDT              (gpu_profile ? gpu_profile->zap_mdt : "a660_zap.mdt")
 
 static uint32_t last_step, skip_steps, pause_ms = 2200, fine, watch_seconds = 20;
-#define ADRENO_GEN1_LAST_STEP 17 /* raised by each stage of spec 034 section 3: G2 (step 3, reads) 2 to 3; G3a (step 4, CX switch) 3 to 4; G3b (step 5, clocks) 4 to 5; G4 (steps 6-9, reads of the GMU, RSCC and SMMU) 5 to 9; G5 (step 10, two words of the GMU's data memory) 9 to 10; G6a (step 11, TrustZone is asked which calls exist) 10 to 11; G6 (step 12, the zap shader's signature to TrustZone) 11 to 12; G7a (steps 13-14: the legacy GMU's raw firmware into its code and data memory, no GMU memory or SMMU yet; spec 044) 12 to 14; G7b (step 15 on a legacy GMU: only the RSCC program is written, the processor stays in reset; spec 044) 14 to 15; G7e (step 16 on a legacy GMU: every start register written, the HFI v1 table in memory, the processor still in reset; spec 044) 15 to 16; G7f (the release) at the same cap; G7g (step 17 on a legacy GMU: the first HFI messages, INIT and FW_VERSION) 16 to 17 */
+#define ADRENO_GEN1_LAST_STEP 17 /* raised by each stage of spec 034 section 3: G2 (step 3, reads) 2 to 3; G3a (step 4, CX switch) 3 to 4; G3b (step 5, clocks) 4 to 5; G4 (steps 6-9, reads of the GMU, RSCC and SMMU) 5 to 9; G5 (step 10, two words of the GMU's data memory) 9 to 10; G6a (step 11, TrustZone is asked which calls exist) 10 to 11; G6 (step 12, the zap shader's signature to TrustZone) 11 to 12; G7a (steps 13-14: the legacy GMU's raw firmware into its code and data memory, no GMU memory or SMMU yet; spec 044) 12 to 14; G7b (step 15 on a legacy GMU: only the RSCC program is written, the processor stays in reset; spec 044) 14 to 15; G7e (step 16 on a legacy GMU: every start register written, the HFI v1 table in memory, the processor still in reset; spec 044) 15 to 16; G7f (the release) at the same cap; G7g (step 17 on a legacy GMU: the first HFI messages, INIT and FW_VERSION) 16 to 17; G8a (step 17 on a legacy GMU: also PERF_TABLE v1, BW_TABLE and TEST, and reads of the mailbox; spec 045) at the same cap */
 static uint32_t step;                   /* the one being performed */
 static uint32_t speed_bin;              /* which of the GPUs of this kind the fuses say this is (step 2) */
 static uint32_t newest_step;            /* the highest one asked for: the one that has not been seen to work */
@@ -1018,6 +1018,11 @@ static struct block gmu = { "gmu", 0, 0x34000 };                        /* soc: 
 #define GMU_AO_HOST_INTERRUPT_STATUS GMU_WORD(0x9305)
 #define GMU_RSCC_CONTROL_ACK    GMU_WORD(0x9308)
 #define GMU_AO_GPU_CX_BUSY_STATUS GMU_WORD(0x930c)
+#define GMU_AO_GPU_CX_BUSY_STATUS2 GMU_WORD(0x930d)     /* a6xx_gmu.xml */
+#define GMU_AO_GPU_CX_BUSY_MASK GMU_WORD(0x930e)
+#define GMU_BOOT_SLUMBER_OPTION GMU_WORD(0x23f8)        /* in the data memory: the legacy GMU's mailbox (a6xx_gmu.xml) */
+#define GMU_GX_VOTE_IDX         GMU_WORD(0x23f9)
+#define GMU_MX_VOTE_IDX         GMU_WORD(0x23fa)
 #define GMU_AHB_FENCE_STATUS    GMU_WORD(0x9313)
 
 /*
@@ -2623,6 +2628,7 @@ programmed:
  */
 #define HFI_BW_TABLE            3
 #define HFI_PERF_TABLE          4
+#define HFI_TEST                5               /* the legacy GMU's: no more messages until the next boot (a6xx_hfi.h) */
 #define HFI_START               10
 #define HFI_CORE_FW_START       14
 #define HFI_GX_BW_PERF_VOTE     30
@@ -2644,8 +2650,16 @@ struct hfi_bw_table {
 	uint32_t header, levels, cnoc_commands, ddr_commands, cnoc_wait, ddr_wait;
 	uint32_t cnoc_address[6], cnoc_data[2][6], ddr_address[8], ddr_data[16][8];
 };
+/* the legacy GMU's table of speeds (a6xx_hfi.h a6xx_hfi_msg_perf_table_v1): two words a level, 43 in all */
+struct hfi_perf_table_v1 {
+	uint32_t header, gpu_levels, gmu_levels;
+	struct {
+		uint32_t vote, khz;
+	} gpu[16], gmu[4];
+};
 
 static uint32_t hfi_number;
+static uint32_t hfi_info_seen;          /* every gmu2host_intr_info value hfi_send() polled, OR-ed (spec 045, G8a) */
 static bool post_mortem_done;
 
 /* Everything waiting in a queue of the GMU's; true if the answer to the message numbered `number` was among it. */
@@ -2792,6 +2806,7 @@ hfi_send(const char *what, uint32_t id, uint32_t *message, uint32_t words)
 	for (int i = 0; i < 10000 && !answered; i++) {
 		sleep_us(100);
 		waiting = rd(gmu.base + GMU_GMU2HOST_INTR_INFO);
+		hfi_info_seen |= waiting;
 		if (waiting & 1) {
 			wr(gmu.base + GMU_GMU2HOST_INTR_CLR, 1);
 		}
@@ -2820,6 +2835,9 @@ hfi_send(const char *what, uint32_t id, uint32_t *message, uint32_t words)
 	return true;
 }
 
+static bool rail_vote(uint32_t level, const uint16_t *rail, unsigned rail_levels, const uint16_t *mx,
+    unsigned mx_levels, uint32_t *vote);
+
 /*
  * The legacy GMU's first messages (Linux a6xx_hfi_start_v1; spec 044 section 3.4, G7g): INIT (id 0: segment 0, where its
  * debug buffer is and how big, cold boot) and FW_VERSION (id 1: the version of the protocol we speak). Nothing else, and
@@ -2830,25 +2848,92 @@ hfi_start_legacy(void)
 {
 	uint32_t init[5] = { 0, 0, GMU_GEN1_DEBUG_ADDRESS, GMU_GEN1_BUFFER_SIZE, 1 };
 	uint32_t version[2] = { 0, 0x100a0000 };
+	uint32_t test[1] = { 0 };
+	static struct hfi_perf_table_v1 perf;
+	static struct hfi_bw_table bw;
+	static const uint32_t linux_bw[4] = { 0x50000, 0x5003c, 0x5000c, 0x5007c };      /* a618_build_bw_table */
+	uint16_t gfx[16], cx[16], mx[16];
+	unsigned gfx_levels = 0, cx_levels = 0, mx_levels = 0;
 
 	if (!cx_ready() || !gmu_runs || hfi == NULL) {
 		printf("adreno: %u: needs the GMU running with its message table: step 16\n", step);
 		return false;
 	}
-	announce("send the legacy GMU its first messages: INIT (its debug buffer, cold boot), then FW_VERSION (the protocol's version); "
-	    "nothing that asks for the 3D core");
+	announce("send the legacy GMU its first messages: INIT (its debug buffer, cold boot), FW_VERSION, then its tables: "
+	    "PERF_TABLE v1 (speeds and votes), BW_TABLE (the A618's one level) and TEST; nothing that asks for the 3D core");
 	if (!(get(&gmu, "hfi_ctrl_status", GMU_HFI_CTRL_STATUS) & 1)) {
 		printf("adreno: %u: the GMU's message queues are not up\n", step);
 		return false;
 	}
 	get(&gpucc, "gx_gdscr", GPUCC_GX_GDSCR);
+	get(&gmu, "boot_slumber_option (mailbox, at rest)", GMU_BOOT_SLUMBER_OPTION);
+	get(&gmu, "gx_vote_idx (mailbox, at rest)", GMU_GX_VOTE_IDX);
+	get(&gmu, "mx_vote_idx (mailbox, at rest)", GMU_MX_VOTE_IDX);
+	get(&gmu, "ao_gpu_cx_busy_status", GMU_AO_GPU_CX_BUSY_STATUS);
+	get(&gmu, "ao_gpu_cx_busy_status2", GMU_AO_GPU_CX_BUSY_STATUS2);
+	get(&gmu, "ao_gpu_cx_busy_mask", GMU_AO_GPU_CX_BUSY_MASK);
 	if (!hfi_send("INIT", 0, init, 5) || !hfi_send("FW_VERSION", 1, version, 2)) {
 		return false;
 	}
+
+	/* G8a: the tables (Linux a6xx_hfi_send_perf_table_v1, a618_build_bw_table, a6xx_hfi_send_test; spec 045 section 3.2) */
+	if (gpu_profile->speed_count > 16 || !rpmh_resource("gfx.lvl", gfx, &gfx_levels) ||
+	    !rpmh_resource("cx.lvl", cx, &cx_levels) || !rpmh_resource("mx.lvl", mx, &mx_levels)) {
+		printf("adreno: %u: RPMh's list lacks one of the rails, or too many speeds\n", step);
+		return false;
+	}
+	perf.gpu_levels = gpu_profile->speed_count;     /* (speeds[0] is "off", as Linux's table) */
+	for (unsigned i = 0; i < perf.gpu_levels; i++) {
+		perf.gpu[i].khz = gpu_profile->speeds[i].khz;
+		if (!rail_vote(gpu_profile->speeds[i].level, gfx, gfx_levels, mx, mx_levels, &perf.gpu[i].vote)) {
+			printf("adreno: %u: RPMh has no level %u for the 3D core's rail\n", step, gpu_profile->speeds[i].level);
+			return false;
+		}
+	}
+	perf.gmu_levels = 2;
+	perf.gmu[0].khz = 0;
+	perf.gmu[1].khz = 200000;
+	if (!rail_vote(0, cx, cx_levels, mx, mx_levels, &perf.gmu[0].vote) ||
+	    !rail_vote(48, cx, cx_levels, mx, mx_levels, &perf.gmu[1].vote)) {
+		return false;
+	}
+	printf("adreno: %u: votes (v1): 3D core %#x %#x %#x %#x (%u levels), GMU %#x %#x\n", step, perf.gpu[0].vote,
+	    perf.gpu[1].vote, perf.gpu[2].vote, perf.gpu[3].vote, perf.gpu_levels, perf.gmu[0].vote, perf.gmu[1].vote);
+	bw.levels = 1;
+	bw.ddr_commands = 3;
+	bw.ddr_wait = 1;
+	bw.ddr_address[0] = rpmh_resource("MC0", NULL, NULL);
+	bw.ddr_address[1] = rpmh_resource("SH0", NULL, NULL);
+	bw.ddr_address[2] = rpmh_resource("ACV", NULL, NULL);
+	bw.ddr_data[0][0] = bw.ddr_data[0][1] = bw.ddr_data[0][2] = 0x40000000;
+	bw.cnoc_commands = 1;
+	bw.cnoc_wait = 1;
+	bw.cnoc_address[0] = rpmh_resource("SN12", NULL, NULL);
+	bw.cnoc_data[0][0] = 0x40000000;
+	bw.cnoc_data[1][0] = 0x60000001;
+	printf("adreno: %u: RPMh's bus resources: MC0 %#x, SH0 %#x, ACV %#x, SN12 %#x (Linux's A618 table: 0x50000, 0x5003c, "
+	    "0x5000c, 0x5007c)\n", step, bw.ddr_address[0], bw.ddr_address[1], bw.ddr_address[2], bw.cnoc_address[0]);
+	if (bw.ddr_address[0] != linux_bw[0] || bw.ddr_address[1] != linux_bw[1] || bw.ddr_address[2] != linux_bw[2] ||
+	    bw.cnoc_address[0] != linux_bw[3]) {
+		printf("adreno: %u: the bus resources are not Linux's A618 ones: not sending the table\n", step);
+		return false;
+	}
+	if (!hfi_send("the table of speeds (v1)", HFI_PERF_TABLE, &perf.header, sizeof(perf) / 4) ||
+	    !hfi_send("the table of bus votes (one level)", HFI_BW_TABLE, &bw.header, sizeof(bw) / 4) ||
+	    !hfi_send("TEST", HFI_TEST, test, 1)) {
+		return false;
+	}
+	get(&gmu, "boot_slumber_option (mailbox, after the tables)", GMU_BOOT_SLUMBER_OPTION);
+	get(&gmu, "gx_vote_idx (mailbox, after the tables)", GMU_GX_VOTE_IDX);
+	get(&gmu, "mx_vote_idx (mailbox, after the tables)", GMU_MX_VOTE_IDX);
+	get(&gmu, "ao_gpu_cx_busy_status", GMU_AO_GPU_CX_BUSY_STATUS);
 	get(&gpucc, "gx_gdscr", GPUCC_GX_GDSCR);
 	get(&gmu, "sptprac_pwr_clk_status", GMU_SPTPRAC_PWR_CLK_STATUS);
 	get(&smmu, "sgfsr", SMMU_SGFSR);
-	printf("adreno: %u: THE LEGACY GMU ANSWERS ITS FIRST MESSAGES: INIT and FW_VERSION accepted\n", step);
+	printf("adreno: %u: gmu2host_intr_info bits seen while its interrupts are masked: %#x (%s)\n", step, hfi_info_seen,
+	    (hfi_info_seen & 1) ? "bit 0 seen: it shows raw status" : "bit 0 never seen: it may show masked status");
+	printf("adreno: %u: THE LEGACY GMU ANSWERS ITS FIRST MESSAGES: INIT, FW_VERSION, PERF_TABLE v1, BW_TABLE and TEST "
+	    "accepted; the 3D core not asked for\n", step);
 	return !space_faulted(&gmu_space);
 }
 
