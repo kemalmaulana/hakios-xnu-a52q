@@ -116,8 +116,13 @@
 #include "time.h"
 
 static const struct adreno_board_profile *gpu_profile;
+/* the firmware files: the profile's names (gpu { } sqe-file, gmu-file, zap-mdt), the A660 family's when there is none */
+#define FW_SQE                  (gpu_profile ? gpu_profile->sqe_file : "a660_sqe.fw")
+#define FW_GMU                  (gpu_profile ? gpu_profile->gmu_file : "a660_gmu.bin")
+#define FW_ZAP_MDT              (gpu_profile ? gpu_profile->zap_mdt : "a660_zap.mdt")
 
 static uint32_t last_step, skip_steps, pause_ms = 2200, fine, watch_seconds = 20;
+#define ADRENO_GEN1_LAST_STEP 2 /* raised by each stage of spec 034 section 3 */
 static uint32_t step;                   /* the one being performed */
 static uint32_t speed_bin;              /* which of the GPUs of this kind the fuses say this is (step 2) */
 static uint32_t newest_step;            /* the highest one asked for: the one that has not been seen to work */
@@ -265,8 +270,8 @@ get(struct block *b, const char *name, uint32_t offset)
 	uint32_t value;
 
 	need(b);
-	watch(b->name, b->phys + offset);
 	if (quiet) {
+		watch(b->name, b->phys + offset);
 		value = rd(b->base + offset);
 		watch(NULL, 0);
 		return value;
@@ -275,6 +280,7 @@ get(struct block *b, const char *name, uint32_t offset)
 		printf("adreno: %u: about to read %s %s at %#x\n", step, b->name, name, b->phys + offset);
 		hold(true);
 	}
+	watch(b->name, b->phys + offset);
 	value = rd(b->base + offset);
 	watch(NULL, 0);
 	printf("adreno: %u: %s %s (%#x) = %#x\n", step, b->name, name, b->phys + offset, value);
@@ -296,6 +302,18 @@ put(struct block *b, const char *name, uint32_t offset, uint32_t value)
 	watch(NULL, 0);
 }
 
+/* A read watched like get(), for the polls and checks that read a register without a step's own access. */
+static uint32_t
+rdw(struct block *b, uint32_t offset)
+{
+	uint32_t value;
+
+	watch(b->name, b->phys + offset);
+	value = rd(b->base + offset);
+	watch(NULL, 0);
+	return value;
+}
+
 /* Set bits of a register unless they are set. Returns what the register holds afterwards. */
 static uint32_t
 set(struct block *b, const char *name, uint32_t offset, uint32_t bits)
@@ -314,12 +332,12 @@ static bool
 wait_for(struct block *b, uint32_t offset, uint32_t mask, uint32_t value, uint32_t ms)
 {
 	for (uint32_t i = 0; i < ms * 10; i++) {
-		if ((rd(b->base + offset) & mask) == value) {
+		if ((rdw(b, offset) & mask) == value) {
 			return true;
 		}
 		sleep_us(100);
 	}
-	return (rd(b->base + offset) & mask) == value;
+	return (rdw(b, offset) & mask) == value;
 }
 
 /* ---- step 1: the clocks from outside, and RPMh's names ------------------------------------------------ */
@@ -338,7 +356,7 @@ static struct block gcc = { "gcc", 0, 0x80000 };                        /* soc: 
 #define GCC_GPU_CFG_AHB_CBCR    0x71004
 #define GCC_GPU_MEMNOC_GFX_CBCR 0x7100c
 #define GCC_GPU_SNOC_DVM_GFX_CBCR 0x71018
-#define GCC_DDRSS_GPU_AXI_CBCR  0x71154
+#define GCC_DDRSS_GPU_AXI_CBCR  (gpu_profile != NULL && gpu_profile->legacy_gmu ? 0x4452c : 0x71154) /* gcc-sc7180.c : gcc-sc7280.c */
 #define CBCR_ENABLE             (1u << 0)       /* a clock's control register: on */
 #define CBCR_OFF                (1u << 31)      /* ... and whether it is in fact off */
 
@@ -424,7 +442,9 @@ get8(struct block *b, const char *name, uint32_t offset)
 		printf("adreno: %u: about to read %s %s at %#x (a byte)\n", step, b->name, name, b->phys + offset);
 		hold(true);
 	}
+	watch(b->name, b->phys + offset);
 	value = rd8(b->base + offset);
+	watch(NULL, 0);
 	printf("adreno: %u: %s %s (%#x) = %#x\n", step, b->name, name, b->phys + offset, value);
 	return value;
 }
@@ -439,7 +459,10 @@ step_fuses(void)
 	bin |= get8(&qfprom, "speed bin, high", QFPROM_CORRECTED + QFPROM_GPU_SPEED_BIN + 1) << 8;
 	bin = bin >> 5 & 0xff;
 	speed_bin = bin;
-	gaming = get8(&qfprom, "gaming bin", QFPROM_CORRECTED + QFPROM_GPU_GAMING_BIN) >> 5 & 1;
+	gaming = 0;
+	if (gpu_profile == NULL || gpu_profile->gaming_fuse != 0) {
+		gaming = get8(&qfprom, "gaming bin", QFPROM_CORRECTED + QFPROM_GPU_GAMING_BIN) >> 5 & 1;
+	}
 	/* dt: qcom,gpu-models: some speed bins are sold under another name (gpu { } alt-model, alt-bins: on the first phone 0xac and 0xbe as the 643) */
 	printf("adreno: %u: speed bin %u: %s; gaming bin %u\n", step, bin,
 	    gpu_profile == NULL ? "unknown" :
@@ -530,7 +553,7 @@ gpucc_answers(void)
 {
 	need(&gcc);
 	need(&gpucc);
-	if (rd(gcc.base + GCC_GPU_CFG_AHB_CBCR) & CBCR_OFF) {
+	if (rdw(&gcc, GCC_GPU_CFG_AHB_CBCR) & CBCR_OFF) {
 		printf("adreno: %u: the GPU clock controller's registers have no clock (gcc gpu_cfg_ahb %#x): step 3\n", step,
 		    rd(gcc.base + GCC_GPU_CFG_AHB_CBCR));
 		return false;
@@ -541,7 +564,7 @@ gpucc_answers(void)
 static bool
 cx_is_on(void)
 {
-	return (rd(gpucc.base + GPUCC_CX_GDSCR) | rd(gpucc.base + GPUCC_CX_HW_CTRL)) & GDSC_POWER_ON;
+	return (rdw(&gpucc, GPUCC_CX_GDSCR) | rdw(&gpucc, GPUCC_CX_HW_CTRL)) & GDSC_POWER_ON;
 }
 
 static void stale_stop(void);
@@ -895,7 +918,7 @@ cx_ready(void)
 	if (!gpucc_answers()) {
 		return false;
 	}
-	gmu_clock = rd(gpucc.base + GPUCC_CX_GMU_CBCR);
+	gmu_clock = rdw(&gpucc, GPUCC_CX_GMU_CBCR);
 	if (!cx_is_on() || (gmu_clock & (CBCR_ENABLE | CBCR_OFF)) != CBCR_ENABLE) {
 		printf("adreno: %u: needs CX on (it is %s) and the GMU's clock running (cx_gmu %#x): steps 4 and 5\n", step,
 		    cx_is_on() ? "on" : "off", gmu_clock);
@@ -1625,7 +1648,7 @@ zap_header(uint64_t *phys)
 	uint64_t size = 0;
 	uint32_t segments, hashes;
 
-	header = image_file(gpu_profile ? gpu_profile->firmware_directory : "fw", "a660_zap.mdt", &size);
+	header = image_file(gpu_profile ? gpu_profile->firmware_directory : "fw", FW_ZAP_MDT, &size);
 	if (header == NULL) {
 		return false;
 	}
@@ -1725,7 +1748,7 @@ step_gmu_space(void)
 		return false;
 	}
 	announce("find the GMU's firmware, fw/a660_gmu.bin, in the small image, and make the memory it asks for");
-	gmu_firmware = image_file(gpu_profile ? gpu_profile->firmware_directory : "fw", "a660_gmu.bin", &gmu_firmware_size);
+	gmu_firmware = image_file(gpu_profile ? gpu_profile->firmware_directory : "fw", FW_GMU, &gmu_firmware_size);
 	if (gmu_firmware == NULL) {
 		return false;
 	}
@@ -2583,7 +2606,7 @@ step_core_space(void)
 		printf("adreno: gpu_private=1: the ring and the fences are the core's privileged accesses' alone\n");
 	}
 	announce("make the 3D core's memory: its ring, its microcode (fw/a660_sqe.fw), a page to try writing to");
-	microcode = image_file(gpu_profile ? gpu_profile->firmware_directory : "fw", "a660_sqe.fw", &size);
+	microcode = image_file(gpu_profile ? gpu_profile->firmware_directory : "fw", FW_SQE, &size);
 	if (microcode == NULL || size < 8 || size > 0x40000 ||
 	    !block_new(&core_space, &core_ring, CORE_RING_ADDRESS, CORE_RING_SIZE, kernels) ||
 	    !block_new(&core_space, &core_sqe, CORE_SQE_ADDRESS, (uint32_t)size - 4, PTE_CORE | PTE_READ_ONLY) ||
@@ -4393,7 +4416,7 @@ hakios_display_scan(uint32_t *frame, uint32_t *line)
 static bool
 start_by_itself(void)
 {
-	static const char *const files[] = { "a660_gmu.bin", "a660_sqe.fw", "a660_zap.mdt", "a660_zap.b02" };
+	const char *const files[] = { FW_GMU, FW_SQE, FW_ZAP_MDT, "a660_zap.b02" };    /* not static: the names are the profile's */
 	/* where the steps read it from: the profile's firmware directory (gpu { } firmware) */
 	const char *directory = gpu_profile ? gpu_profile->firmware_directory : "fw";
 	const char *missing = NULL;
@@ -4449,6 +4472,9 @@ blocks_of_board(void)
 	rscc.phys = board->adreno.rscc;
 	smmu.phys = board->adreno.smmu;
 	pdc.phys = board->adreno.pdc;
+	/* the A618's GMU and SMMU blocks are smaller than the A660 family's (spec 043 section 2) */
+	gmu.size = board->adreno.gmu_size ? board->adreno.gmu_size : 0x34000;
+	smmu.size = board->adreno.smmu_size ? board->adreno.smmu_size : 0x20000;
 	tsens.phys = board->adreno.tsens;
 	return true;
 }
@@ -4465,8 +4491,15 @@ hakios_adreno_init(void)
 	uint32_t only = 0, done = 0, failed = 0, keep = 0;
 	bool by_itself = false;
 
-	if (!hakios_board_has(HAKIOS_HAS_GPU_A660)) {
+	if (!hakios_board_has(HAKIOS_HAS_GPU_A660) && !hakios_board_has(HAKIOS_HAS_GPU_A630)) {
 		return;                 /* no Adreno on this board: nothing to say */
+	}
+	if (hakios_board_has(HAKIOS_HAS_GPU_A630)) {    /* legacy GMU: silent unless asked (spec 043) */
+		uint32_t asked = 0;
+		if (!PE_parse_boot_argn("adreno", &asked, sizeof(asked)) &&
+		    !(PE_parse_boot_argn("gpu", &asked, sizeof(asked)) && asked)) {
+			return;
+		}
 	}
 	gpu_profile = adreno_profile_for_board();
 	if (gpu_profile == NULL) {
@@ -4509,6 +4542,11 @@ hakios_adreno_init(void)
 		}
 	}
 	if (!PE_parse_boot_argn("adreno", &last_step, sizeof(last_step))) {
+		if (gpu_profile->legacy_gmu) {
+			printf("adreno: THE GPU IS NOT STARTED: the %s's legacy GMU path is not written yet; adreno=N runs "
+			    "the steps that are\n", gpu_profile->model);
+			return;
+		}
 		if (!(PE_parse_boot_argn("gpu", &only, sizeof(only)) && only) || !start_by_itself()) {
 			return;
 		}
@@ -4523,6 +4561,11 @@ hakios_adreno_init(void)
 	if (PE_parse_boot_argn("adreno_only", &only, sizeof(only)) && only > 0 && only <= STEPS) {
 		last_step = only;
 		skip_steps = ~(1u << only);
+	}
+	if (gpu_profile->legacy_gmu && last_step > ADRENO_GEN1_LAST_STEP) {
+		printf("adreno: the %s (legacy GMU) goes up to step %u so far: steps above it are the A660 family's and "
+		    "are not run\n", gpu_profile->model, ADRENO_GEN1_LAST_STEP);
+		last_step = ADRENO_GEN1_LAST_STEP;
 	}
 	PE_parse_boot_argn("adreno_pause", &pause_ms, sizeof(pause_ms));
 	PE_parse_boot_argn("adreno_fine", &fine, sizeof(fine));

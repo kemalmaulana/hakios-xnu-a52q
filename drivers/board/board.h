@@ -42,6 +42,8 @@ enum {
 	                                         * and keyboard (board/virtio_net.c, board/virtio_input.c) */
 	HAKIOS_HAS_GPU_A660     = 1u << 14,     /* an Adreno of the A660 family behind a GMU; what differs from one to
 	                                         * the next is the board's gpu { } (board/adreno.c, gpu=1) */
+	HAKIOS_HAS_GPU_A630     = 1u << 23,     /* an Adreno of the a630 family (615, 616, 618, 619) behind a legacy GMU:
+	                                         * raw firmware, HFI v1, SPTPRAC by hand (board/adreno.c, adreno=N; spec 043) */
 	/*
 	 * Drivers of one part, wired the way one phone has it (the pins, the bus, the chip): a board lists
 	 * one only if it has that part wired that way. Asked for on any other board, the driver says so and
@@ -138,12 +140,15 @@ struct hakios_board {
 		uint32_t gpu, gmu, gpucc, cx_misc, rscc, smmu, pdc;
 		uint32_t qfprom;                /* the fuses, where the speed and gaming bins are */
 		uint32_t tsens;                 /* the TSENS controller with the GPU's two sensors; 0: not read */
+		uint32_t gmu_size, smmu_size;   /* 0: the A660 family's 0x34000, 0x20000 */
+		uint32_t pdc_seq;               /* the legacy GMU's PDC sequencer; 0: none */
 	} adreno;
 
 	/* the GPU (board: gpu { }) */
 	struct {
 		const char *model;              /* "Adreno 642" */
 		const char *firmware;           /* the small image's directory with a660_gmu.bin, a660_sqe.fw, a660_zap.* */
+		const char *sqe_file, *gmu_file, *zap_mdt;      /* firmware file names */
 		const char *alt_model;          /* what the parts with the speed bins alt_bins are sold as; NULL: none */
 		uint32_t alt_bins[2];
 		uint32_t chip_id, gmem_bytes;

@@ -98,7 +98,8 @@ SOC_SCHEMA = {
     'spmi': {'core': (int, True), 'cnfg': (int, True), 'observer': (int, True), 'channels': (int, False),
              'ee': (int, False), 'channel_map': (int, False), 'bus': (int, False)},
     'adreno': {'gpu': (int, True), 'gmu': (int, True), 'gpucc': (int, True), 'cx_misc': (int, True), 'rscc': (int, True),
-               'smmu': (int, True), 'pdc': (int, True), 'qfprom': (int, True), 'tsens': (int, False)},
+               'smmu': (int, True), 'pdc': (int, True), 'qfprom': (int, True), 'tsens': (int, False),
+               'gmu_size': (int, False), 'smmu_size': (int, False), 'pdc_seq': (int, False)},
     'pins': {'tlmm': (int, True), 'tiles': ([int], False)},
     'smmu': {'apps': (int, True), 'audio_stream': ([int], False), 'wifi_stream': ([int], False),
              'camera_stream': ([int], False)},
@@ -163,10 +164,11 @@ BOARD_SCHEMA = {
              'charge_counter_divisor': (int, False)},
     'gpu': {'model': (str, True), 'chip_id': (int, True), 'firmware': (str, True), 'gmem_kb': (int, True),
             'primitive_fifo': (int, True), 'hang_cycles': (int, True), 'uche_cmdq_config': (int, False),
-            'speed_fuse': (int, True), 'gaming_fuse': (int, True), 'highest_bank_bit': (int, True),
+            'speed_fuse': (int, True), 'gaming_fuse': (int, False), 'highest_bank_bit': (int, True),
             'gcc_debug_gpucc': (int, True), 'zap_must_authenticate': (bool, False),
             'speeds_khz': ([int], True), 'speed_levels': ([int], True), 'default_speed': (int, True),
-            'alt_model': (str, False), 'alt_bins': ([int], False)},
+            'alt_model': (str, False), 'alt_bins': ([int], False),
+            'sqe_file': (str, False), 'gmu_file': (str, False), 'zap_mdt': (str, False)},
     'mic': {'codec_reset': (int, True)},
     'camera': {'pmic_pins': ([int], True), 'pmic_reset': (int, True), 'sensors': ([CAMERA_SENSOR], True), 'test_sensor': (str, False),
                'darwin_sensor': (str, False), 'darwin_front': (str, False)},
@@ -189,6 +191,7 @@ FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virt
                  'torch-pm8350c': ('spmi',), 'ddr-rpmh': ('rpmh',),
                  'camera-sm7325': ('spmi', 'pins', 'clocks', 'rpmh', 'smmu', 'camera'),
                  'gpu-a660': ('adreno', 'clocks', 'rpmh'),
+                 'gpu-a630': ('adreno', 'clocks', 'rpmh'),
                  # the part drivers that drive the SoC's pins, switch a bus's clocks on in the GCC, ask RPMh
                  # for a part's supply, and give a device its addresses in the SMMU
                  'touch-goodix': ('pins', 'clocks', 'rpmh'), 'touch-ft3658u': ('pins', 'clocks', 'rpmh'),
@@ -212,6 +215,7 @@ FEATURE_BOOTARGS = {
     'adsp': 'adsp=1',
     'display-scan': 'fb_scan=1, the default',
     'gpu-a660': 'gpu=1',
+    'gpu-a630': 'adreno=1 and adreno=2 look; higher steps and gpu=1 are refused (spec 043)',
     'virtio': 'virtio_net=1, virtio_input=1',
     'touch-goodix': 'touchscreen=1',
     'touch-ft3658u': 'touchscreen=1',
@@ -231,7 +235,7 @@ FEATURE_BOOTARGS = {
 # features that are a driver of one part as one phone has it wired, by the first word of their names
 PART_DRIVERS = ('bluetooth', 'touch', 'speaker', 'haptic', 'imu', 'torch', 'camera', 'wifi', 'mic', 'modem')
 # ... and of the board's own file
-FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'gpu-a660': 'gpu', 'adsp': 'adsp', 'buttons-pmic': 'buttons', 'torch-pm8350c': 'torch',
+FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'gpu-a660': 'gpu', 'gpu-a630': 'gpu', 'adsp': 'adsp', 'buttons-pmic': 'buttons', 'torch-pm8350c': 'torch',
                           'haptic-aw86927': 'haptic', 'haptic-coindc': 'vibrator', 'speaker-aw88261': 'speaker', 'mic-wcd938x': 'mic', 'touch-goodix': 'touch',
                           'touch-ft3658u': 'touch', 'touch-ft5x06': 'touch_i2c', 'camera-sm7325': 'camera', 'imu-lsm6dso': 'imu',
                           'imu-bmi160': 'imu', 'bluetooth-wcn6750': 'bt_wcn6750'}
@@ -829,6 +833,12 @@ def load(problems=None):
                 problems.add(f'{rel} [gpu]', 'firmware: the name of a directory of the small image, without slashes')
             if gpu['chip_id'] == 0:
                 problems.add(f'{rel} [gpu]', 'chip_id must not be 0')
+            for key in ('speed_fuse', 'gaming_fuse'):
+                if key in gpu and gpu[key] + 0x4001 >= 0x7000:
+                    problems.add(f'{rel} [gpu]', f'{key}: adreno.c reads qfprom + 0x4000 + {key} in a 0x7000 map: at most 0x2ffe')
+            for key in ('sqe_file', 'gmu_file', 'zap_mdt'):
+                if key in gpu and not re.fullmatch(r'[A-Za-z0-9._-]+', gpu[key]):
+                    problems.add(f'{rel} [gpu]', f'{key}: the name of a file of the small image, without slashes')
             if ('alt_model' in gpu) != ('alt_bins' in gpu) or not 1 <= len(gpu.get('alt_bins', [0])) <= 2:
                 problems.add(f'{rel} [gpu]', 'alt_model goes with alt_bins, one or two speed bins')
         if 'mic' in data and not 0 <= data['mic']['codec_reset'] <= 255:
@@ -856,6 +866,8 @@ def load(problems=None):
         if sum(chip in data.get('features', []) for chip in TOUCH_CHIPS) > 1:
             problems.add(rel, 'features "' + '", "'.join(chip for chip in TOUCH_CHIPS if chip in data['features']) +
                          '" are drivers of different touch controllers: a board has one, list the one it has')
+        if 'gpu-a660' in data.get('features', []) and 'gpu-a630' in data.get('features', []):
+            problems.add(rel, 'one GPU family: list the one it has')
         if 'virtio' in data.get('features', []) and len(data['features']) > 1:
             problems.add(rel, 'feature "virtio" is an emulator\'s: not beside the features of a phone')
         if data.get('screen', {}).get('statusbar_leading_shift', 0) > 200:
@@ -1040,6 +1052,7 @@ def table_text(socs, boards):
                     f'\t\t\t.gpu = {adreno["gpu"]:#010x}, .gmu = {adreno["gmu"]:#010x}, .gpucc = {adreno["gpucc"]:#010x},',
                     f'\t\t\t.cx_misc = {adreno["cx_misc"]:#010x}, .rscc = {adreno["rscc"]:#010x}, .smmu = {adreno["smmu"]:#010x},',
                     f'\t\t\t.pdc = {adreno["pdc"]:#010x}, .qfprom = {adreno["qfprom"]:#010x}, .tsens = {adreno.get("tsens", 0):#010x},',
+                    f'\t\t\t.gmu_size = {adreno.get("gmu_size", 0):#x}, .smmu_size = {adreno.get("smmu_size", 0):#x}, .pdc_seq = {adreno.get("pdc_seq", 0):#010x},',
                     '\t\t},']
         pins = soc.get('pins')
         if pins:
@@ -1221,10 +1234,12 @@ def table_text(socs, boards):
                 f'\t\t\t.chip_id = {gpu["chip_id"]:#010x}, .gmem_bytes = {gpu["gmem_kb"]} * 1024,',
                 f'\t\t\t.primitive_fifo = {gpu["primitive_fifo"]:#010x}, .hang_cycles = {gpu["hang_cycles"]:#x}, '
                 f'.uche_cmdq_config = {gpu.get("uche_cmdq_config", 0):#x},',
-                f'\t\t\t.speed_fuse = {gpu["speed_fuse"]:#x}, .gaming_fuse = {gpu["gaming_fuse"]:#x}, '
+                f'\t\t\t.speed_fuse = {gpu["speed_fuse"]:#x}, .gaming_fuse = {gpu.get("gaming_fuse", 0):#x}, '
                 f'.highest_bank_bit = {gpu["highest_bank_bit"]},',
                 f'\t\t\t.gcc_debug_gpucc = {gpu["gcc_debug_gpucc"]:#x}, '
                 f'.zap_must_authenticate = {int(gpu.get("zap_must_authenticate", False))},',
+                f'\t\t\t.sqe_file = {c_string(gpu.get("sqe_file", "a660_sqe.fw"))}, .gmu_file = {c_string(gpu.get("gmu_file", "a660_gmu.bin"))}, '
+                f'.zap_mdt = {c_string(gpu.get("zap_mdt", "a660_zap.mdt"))},',
                 f'\t\t\t.speed_count = {len(gpu["speeds_khz"])}, .default_speed = {gpu["default_speed"]},',
                 f'\t\t\t.speeds_khz = {{ {", ".join(str(v) for v in gpu["speeds_khz"])} }},',
                 f'\t\t\t.speed_levels = {{ {", ".join(str(v) for v in gpu["speed_levels"])} }},',
