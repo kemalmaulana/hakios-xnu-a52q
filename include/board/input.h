@@ -58,6 +58,7 @@ struct hakios_hid_record {
 #ifdef KERNEL
 /* For drivers; not from interrupt context. */
 void hakios_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y);
+bool hakios_touch_reading(void);       /* /dev/hakios-touch is open for reading (backboardd is up) */
 void hakios_drivers_init(void);         /* every driver started, in order: bsd_init() calls it (bsd/dev/board/drivers.c) */
 void hakios_input_init(void);          /* /dev/hakios-touch */
 void hakios_hid_init(void);            /* /dev/hakios-hid */

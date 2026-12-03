@@ -37,8 +37,16 @@
  *   1  map the arbiter and read its version             (the first access to that block)
  *   2  find the channels of the two peripherals         (reads of the arbiter's tables)
  *   3  ask each peripheral what it is                   (the first transfers on the bus)
- *   4  read how the keys' inputs are set up, and what they say now
+ *   4  read how the keys' inputs are set up, and what they say now; with buttons_steps=4, then a watch of
+ *      the raw status registers for buttons_watch seconds: each change in the log, nothing sent to Darwin
  *   5  watch them                                       (the default)
+ * Every step says, before it reads, which SID and register address it reads (or which of the arbiter's
+ * tables): when a read takes the phone down, the last "buttons: step" line in the loader's log names it.
+ * A peripheral whose channel another system on the chip owns (step 2 prints the owners) is not read at all
+ * unless buttons_foreign=1 says so: on this kind of phone some blocks are TrustZone's or the hypervisor's,
+ * and an access to one of those has reset or hung the phone with no message (spec 012).
+ * Records go to Darwin only while /dev/hakios-touch is open for reading (backboardd is up): a key pressed
+ * earlier is said in the log and not queued, or backboardd would get it, stale, at its start.
  *
  * The power-on block is of either kind Linux's pm8941-pwrkey.c reads: the one split in two of the PMK8350 and
  * after ("generation 3": its half for the operating system, the keys in bits 7 and 6 of its status), or the one of
@@ -105,12 +113,17 @@ struct peripheral {
 	uint16_t        id;             /* slave << 8 | peripheral: the high byte of its register addresses */
 	uint16_t        channel;
 	bool            found;
+	uint8_t         owner;          /* the system that owns the channel taken (writes, interrupts) */
 	unsigned        unread;         /* the looks in a row whose read of it has failed (up to LET_GO_LOOKS) */
 };
 /* The board's buttons { }; on both phones so far 0x013 (registers 0x1300 of slave 0) and 0x18d (0x8d00 of slave 1). */
 static struct peripheral pon = { .name = "the power-on block" };
 static struct peripheral pin = { .name = "volume up's GPIO" };
 #define REGISTERS(p)            (((p)->id & 0xffu) << 8)        /* where its registers begin, on its slave */
+#define SID(p)                  ((unsigned)((p)->id >> 8))      /* its slave on the bus */
+
+/* boot-arg buttons_foreign=1: read a peripheral whose channel another system owns as well (Linux's way) */
+static uint32_t foreign;
 
 /* How the reads have gone: said once a minute. */
 static struct {
@@ -162,10 +175,34 @@ find_channel(struct peripheral *p)
 		if (!p->found || owner == arb.system) {
 			p->found = true;
 			p->channel = (uint16_t)n;
+			p->owner = (uint8_t)owner;
 		}
 	}
 	if (!p->found) {
 		printf("buttons: no channel of the arbiter is %s (slave %u, peripheral %#x)\n", p->name, p->id >> 8, p->id & 0xff);
+	}
+}
+
+/*
+ * The end of step 2: the channel taken, and whose it is. Reads go through this system's observer, which
+ * the arbiter gives every system for every peripheral; still, one that another system owns is not read
+ * without buttons_foreign=1 (on this phone a block of TrustZone's or the hypervisor's has reset it when read).
+ */
+static void
+check_owner(struct peripheral *p)
+{
+	if (!p->found) {
+		return;
+	}
+	printf("buttons: %s: SID %u, registers %#06x.., channel %u, owned by system %u (this kernel is system %u)\n", p->name,
+	    SID(p), REGISTERS(p), p->channel, p->owner, arb.system);
+	if (p->owner != arb.system) {
+		if (!foreign) {
+			printf("buttons: %s: ANOTHER SYSTEM OWNS ITS CHANNEL: not read (buttons_foreign=1 reads it anyway)\n", p->name);
+			p->found = false;
+		} else {
+			printf("buttons: %s: another system owns its channel; read anyway (buttons_foreign=1)\n", p->name);
+		}
 	}
 }
 
@@ -194,6 +231,9 @@ find_channel(struct peripheral *p)
 #define PON_GEN3_RESIN          0x40
 #define PON_KPDPWR_BEFORE       0x01            /* generations 1 and 2 */
 #define PON_RESIN_BEFORE        0x02
+#define PON_PULL_CTL            0x70            /* generations 1 and 2 (pm8941-pwrkey.c); the next is the debounce */
+#define PON_KPDPWR_PULL_UP      0x02
+#define PON_RESIN_PULL_UP       0x01
 static uint8_t pon_kpdpwr = PON_GEN3_KPDPWR, pon_resin = PON_GEN3_RESIN;   /* (the block's, from step 3) */
 
 /* a GPIO of the low or medium voltage kind */
@@ -217,6 +257,7 @@ static struct button {
 	bool            live;           /* it has been seen released */
 	bool            last;           /* the look before this one */
 	bool            down;           /* as reported */
+	bool            sent;           /* its press went to Darwin, and its release has not yet */
 	uint64_t        since;          /* when it went down */
 	uint32_t        presses;
 } power = { .name = "power", .record = HAKIOS_BUTTON_LOCK },
@@ -235,6 +276,29 @@ now_text(char *text, size_t size, uint64_t now)
 	clock_get_calendar_microtime(&seconds, &micro);
 	snprintf(text, size, "%llu.%03llu s (%02u:%02u:%02u.%03u UTC)", up / NSEC_PER_SEC, up / NSEC_PER_MSEC % 1000,
 	    (unsigned)(seconds / 3600 % 24), (unsigned)(seconds / 60 % 60), (unsigned)(seconds % 60), (unsigned)(micro / 1000));
+}
+
+/*
+ * A press or a release to Darwin. A press goes only while somebody reads /dev/hakios-touch (backboardd is up):
+ * one made before is said and kept back, or backboardd would take it, stale, at its start. A release goes only
+ * after a press that went.
+ */
+static void
+button_send(struct button *b, bool pressed)
+{
+	if (pressed) {
+		if (!hakios_touch_reading()) {
+			printf("buttons: ... not sent: nobody reads /dev/hakios-touch yet (backboardd is not up)\n");
+			return;
+		}
+		b->sent = true;
+	} else {
+		if (!b->sent) {
+			return;
+		}
+		b->sent = false;
+	}
+	hakios_touch_post(pressed ? HAKIOS_BUTTON_DOWN : HAKIOS_BUTTON_UP, b->record, 0, 0);
 }
 
 static void
@@ -268,7 +332,7 @@ button_look(struct button *b, bool pressed)
 		absolutetime_to_nanoseconds(now - b->since, &held);
 		printf("buttons: %s released at %s, after %llu ms\n", b->name, when, held / NSEC_PER_MSEC);
 	}
-	hakios_touch_post(pressed ? HAKIOS_BUTTON_DOWN : HAKIOS_BUTTON_UP, b->record, 0, 0);
+	button_send(b, pressed);
 }
 
 /*
@@ -289,19 +353,22 @@ button_unread(const struct peripheral *p, struct button *b)
 	b->down = false;
 	b->last = false;
 	printf("buttons: %s let go: %s has not been read for %u looks in a row\n", b->name, p->name, p->unread);
-	hakios_touch_post(HAKIOS_BUTTON_UP, b->record, 0, 0);
+	button_send(b, false);
 }
 
-/* One look at both peripherals. */
-static void
+/* One look at both peripherals. True if every read of it failed (the caller then waits longer). */
+static bool
 buttons_poll(void)
 {
 	static unsigned said;
 	const char *problem;
 	uint8_t status;
+	unsigned reads = 0, failed = 0;
 
 	if (power.usable || volume_down.usable) {
 		problem = spmi_read(&pon, REG_RT_STATUS, &status, 1);
+		reads++;
+		failed += problem != NULL;
 		if (problem == NULL) {
 			pon.unread = 0;
 			button_look(&power, status & pon_kpdpwr);
@@ -318,6 +385,8 @@ buttons_poll(void)
 	}
 	if (volume_up.usable) {
 		problem = spmi_read(&pin, REG_RT_STATUS, &status, 1);
+		reads++;
+		failed += problem != NULL;
 		if (problem == NULL) {
 			pin.unread = 0;
 			button_look(&volume_up, !(status & GPIO_LEVEL));
@@ -330,6 +399,7 @@ buttons_poll(void)
 			}
 		}
 	}
+	return reads != 0 && failed == reads;
 }
 
 /* Step 3: is each peripheral what the registers above are those of? */
@@ -342,7 +412,8 @@ identify(const struct peripheral *p, uint8_t type, uint8_t subtype_from, uint8_t
 	if (!p->found) {
 		return false;
 	}
-	printf("buttons: next: read the type of %s through channel %u (2 registers, 0x%02x04)\n", p->name, p->channel, p->id & 0xff);
+	printf("buttons: step 3: reading SID %u addr %#06x (type, subtype: 2 registers) of %s through channel %u\n", SID(p),
+	    REGISTERS(p) + REG_TYPE, p->name, p->channel);
 	problem = spmi_read(p, REG_TYPE, is, 2);
 	if (problem != NULL) {
 		printf("buttons: %s: %s\n", p->name, problem);
@@ -394,8 +465,9 @@ pon_inputs(void)
 	const char *problem;
 	uint8_t r[8], more[2];
 
-	printf("buttons: next: read the status and the interrupt setup of %s (registers %#x to %#x)\n", pon.name,
-	    REGISTERS(&pon) + 0x10, REGISTERS(&pon) + 0x19);
+	printf("buttons: step 4: reading SID %u addr %#06x..%#06x and %#06x..%#06x (status, interrupt setup) of %s\n", SID(&pon),
+	    REGISTERS(&pon) + REG_RT_STATUS, REGISTERS(&pon) + REG_RT_STATUS + 7, REGISTERS(&pon) + REG_INT_LATCHED,
+	    REGISTERS(&pon) + REG_INT_PENDING, pon.name);
 	problem = spmi_read(&pon, REG_RT_STATUS, r, 8);
 	if (problem == NULL) {
 		problem = spmi_read(&pon, REG_INT_LATCHED, more, 2);
@@ -408,6 +480,18 @@ pon_inputs(void)
 	    "enabled %#x, latched %#x, pending %#x\n", r[0], (r[0] & pon_kpdpwr) ? "HELD" : "released",
 	    (r[0] & pon_resin) ? "HELD" : "released", r[REG_INT_SET_TYPE - REG_RT_STATUS], r[REG_INT_POLARITY_HIGH - REG_RT_STATUS],
 	    r[REG_INT_POLARITY_LOW - REG_RT_STATUS], r[REG_INT_ENABLED - REG_RT_STATUS], more[0], more[1]);
+	if (pon_kpdpwr == PON_KPDPWR_BEFORE) {
+		/* (before generation 3: whether the keys' inputs have their pull-ups, as the firmware left them; only said) */
+		printf("buttons: step 4: reading SID %u addr %#06x..%#06x (pull-ups, debounce) of %s\n", SID(&pon),
+		    REGISTERS(&pon) + PON_PULL_CTL, REGISTERS(&pon) + PON_PULL_CTL + 1, pon.name);
+		problem = spmi_read(&pon, PON_PULL_CTL, more, 2);
+		if (problem == NULL) {
+			printf("buttons: power-on block: pull control %#x (power's pull-up %s, volume down's %s), debounce %#x\n", more[0],
+			    (more[0] & PON_KPDPWR_PULL_UP) ? "on" : "OFF", (more[0] & PON_RESIN_PULL_UP) ? "on" : "OFF", more[1]);
+		} else {
+			printf("buttons: %s, its pull control: %s (only said; the keys are read all the same)\n", pon.name, problem);
+		}
+	}
 	power.usable = volume_down.usable = true;
 	power.last = r[0] & pon_kpdpwr;
 	volume_down.last = r[0] & pon_resin;
@@ -421,8 +505,8 @@ pin_input(void)
 	uint8_t c[8], status = 0;
 	unsigned mode, pull;
 
-	printf("buttons: next: read the setup and the level of %s (registers %#x to %#x, %#x)\n", pin.name,
-	    REGISTERS(&pin) + 0x40, REGISTERS(&pin) + 0x47, REGISTERS(&pin) + 0x10);
+	printf("buttons: step 4: reading SID %u addr %#06x..%#06x and %#06x (setup, level) of %s\n", SID(&pin),
+	    REGISTERS(&pin) + GPIO_REG_MODE, REGISTERS(&pin) + GPIO_REG_MODE + 7, REGISTERS(&pin) + REG_RT_STATUS, pin.name);
 	problem = spmi_read(&pin, GPIO_REG_MODE, c, 8);
 	if (problem == NULL) {
 		problem = spmi_read(&pin, REG_RT_STATUS, &status, 1);
@@ -447,6 +531,81 @@ pin_input(void)
 	volume_up.last = !(status & GPIO_LEVEL);
 }
 
+/*
+ * buttons_steps=4: after step 4, the status registers read every WATCH_MS for `seconds` and each change said
+ * with its raw value; nothing goes to Darwin. For a person at the phone to press each key once, and the log to
+ * show which bit moved. Bounded: WATCH_LINES lines at most, and it stops after WATCH_FAILED failed looks in a row.
+ */
+#define WATCH_MS                20
+#define WATCH_LINES             400
+#define WATCH_FAILED            50
+
+static void
+watch_raw(uint32_t seconds)
+{
+	uint64_t looks = (uint64_t)seconds * 1000 / WATCH_MS, n;
+	unsigned lines = 0, failed_row = 0, changes = 0;
+	int pon_was = -1, pin_was = -1;
+	const char *problem;
+	char when[64];
+	uint8_t status;
+
+	printf("buttons: step 4 watch: reading%s%s every %u ms for %u s; nothing is sent to Darwin. Press and hold (about "
+	    "1 s) each key ALONE now: power, volume up, volume down (never power with volume down)\n",
+	    power.usable ? " the power-on status" : "", volume_up.usable ? " and volume up's pin level" : "", WATCH_MS, seconds);
+	if (power.usable || volume_up.usable) {
+		printf("buttons: step 4 watch: power-on status is SID %u addr %#06x; volume up's level SID %u addr %#06x\n", SID(&pon),
+		    REGISTERS(&pon) + REG_RT_STATUS, SID(&pin), REGISTERS(&pin) + REG_RT_STATUS);
+	}
+	for (n = 0; n < looks; n++) {
+		bool ok = false;
+
+		if (power.usable) {
+			problem = spmi_read(&pon, REG_RT_STATUS, &status, 1);
+			if (problem == NULL) {
+				ok = true;
+				if (status != pon_was) {
+					if (pon_was >= 0) {
+						changes++;
+					}
+					if (lines++ < WATCH_LINES) {
+						now_text(when, sizeof(when), mach_absolute_time());
+						printf("buttons: watch: %s power-on status %#04x (power %s, volume down %s)\n", when, status,
+						    (status & pon_kpdpwr) ? "HELD" : "up", (status & pon_resin) ? "HELD" : "up");
+					}
+					pon_was = status;
+				}
+			}
+		}
+		if (volume_up.usable) {
+			problem = spmi_read(&pin, REG_RT_STATUS, &status, 1);
+			if (problem == NULL) {
+				ok = true;
+				if (status != pin_was) {
+					if (pin_was >= 0) {
+						changes++;
+					}
+					if (lines++ < WATCH_LINES) {
+						now_text(when, sizeof(when), mach_absolute_time());
+						printf("buttons: watch: %s volume up's pin status %#04x (level %s: volume up %s)\n", when, status,
+						    (status & GPIO_LEVEL) ? "high" : "low", (status & GPIO_LEVEL) ? "up" : "HELD");
+					}
+					pin_was = status;
+				}
+			}
+		}
+		failed_row = ok ? 0 : failed_row + 1;
+		if (failed_row >= WATCH_FAILED) {
+			printf("buttons: step 4 watch: %u looks in a row without a good read: stopped\n", failed_row);
+			break;
+		}
+		delay_for_interval(WATCH_MS, NSEC_PER_MSEC);
+	}
+	printf("buttons: step 4 watch: done: %llu looks, %u changes, %llu reads of the bus (%llu failed, %llu us each, the "
+	    "longest %llu)\n", n, changes, bus.reads, bus.failed, bus.reads ? bus.total_ns / bus.reads / 1000 : 0,
+	    bus.longest_ns / 1000);
+}
+
 static void
 say_summary(void)
 {
@@ -463,9 +622,16 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 	const struct hakios_board *board = hakios_board();
 	uint32_t steps = (uint32_t)(uintptr_t)parameter;
 	bool known, pon_known, pin_known;
+	uint32_t watch = 300, wait_ms = POLL_MS;
+	unsigned failing = 0;
 
-	printf("buttons: step 1: map the PMIC arbiter (%#x, %#x, %#x) and read its version\n", board->spmi.core, board->spmi.cnfg,
-	    board->spmi.observer);
+	/* boot-arg buttons_watch=SECONDS: with buttons_steps=4, how long the raw watch after step 4 lasts (300; 0: none; 3600 at most) */
+	PE_parse_boot_argn("buttons_watch", &watch, sizeof(watch));
+	if (watch > 3600) {
+		watch = 3600;
+	}
+	printf("buttons: step 1: map the PMIC arbiter (%#x, %#x, %#x) and read its version (core + 0x000) and channel count "
+	    "(core + 0x004)\n", board->spmi.core, board->spmi.cnfg, board->spmi.observer);
 	known = hakios_spmi_map(&arb);
 	printf("buttons: PMIC arbiter version %#x, %u channels\n", arb.version, arb.channels);
 	if (!known) {
@@ -476,9 +642,13 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 		goto out;
 	}
 
-	printf("buttons: step 2: look through the arbiter's table for the channels of the two peripherals\n");
+	printf("buttons: step 2: reading the arbiter's table of channels (core %#x + 0x900, %u words) and their owners (cnfg %#x "
+	    "+ 0x700) for SID %u peripheral %#x and SID %u peripheral %#x\n", board->spmi.core, arb.channels, board->spmi.cnfg,
+	    SID(&pon), pon.id & 0xff, SID(&pin), pin.id & 0xff);
 	find_channel(&pon);
 	find_channel(&pin);
+	check_owner(&pon);
+	check_owner(&pin);
 	if (steps < 3) {
 		goto out;
 	}
@@ -511,13 +681,31 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 	volume_down.live = volume_down.usable && !volume_down.last;
 	volume_up.live = volume_up.usable && !volume_up.last;
 	if (steps < 5) {
+		if (steps == 4 && watch != 0) {
+			watch_raw(watch);
+		}
 		goto out;
 	}
 
-	printf("buttons: step 5: watching%s%s%s, every %u ms: power is the side button\n", power.usable ? " power" : "",
-	    volume_up.usable ? " volume-up" : "", volume_down.usable ? " volume-down" : "", POLL_MS);
+	printf("buttons: step 5: watching%s%s%s, every %u ms (SID %u addr %#06x, SID %u addr %#06x): power is the side button; "
+	    "sent to Darwin once backboardd reads /dev/hakios-touch\n", power.usable ? " power" : "",
+	    volume_up.usable ? " volume-up" : "", volume_down.usable ? " volume-down" : "", POLL_MS, SID(&pon),
+	    REGISTERS(&pon) + REG_RT_STATUS, SID(&pin), REGISTERS(&pin) + REG_RT_STATUS);
 	for (unsigned tick = 1;; tick++) {
-		buttons_poll();
+		/* a look whose every read failed: the next one later, up to a second (a read that never ends holds the bus 2 ms) */
+		if (buttons_poll()) {
+			failing += failing < 6;
+			wait_ms = POLL_MS << failing;
+			if (wait_ms > 1000) {
+				wait_ms = 1000;
+			}
+			if (failing == 6 && wait_ms == 1000 && tick % 60 == 0) {
+				printf("buttons: every read is failing: looking once a second\n");
+			}
+		} else {
+			failing = 0;
+			wait_ms = POLL_MS;
+		}
 		/* once early on as well: a short run is to say what the reads cost too */
 		if (tick % MINUTE_TICKS == 0 || tick == 10 * 1000 / POLL_MS) {
 			say_summary();
@@ -531,12 +719,12 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 				if (keys[k]->down) {
 					keys[k]->down = false;
 					printf("buttons: %s let go: it was held when the reads stopped\n", keys[k]->name);
-					hakios_touch_post(HAKIOS_BUTTON_UP, keys[k]->record, 0, 0);
+					button_send(keys[k], false);
 				}
 			}
 			break;
 		}
-		delay_for_interval(POLL_MS, NSEC_PER_MSEC);
+		delay_for_interval(wait_ms, NSEC_PER_MSEC);
 	}
 out:
 	if (steps < 5) {
@@ -583,6 +771,8 @@ hakios_buttons_init(void)
 		pin.name = board->buttons.volume_up_name;
 	}
 	PE_parse_boot_argn("buttons_steps", &steps, sizeof(steps));
+	/* boot-arg buttons_foreign=1: read a key's peripheral even when another system on the chip owns its channel */
+	PE_parse_boot_argn("buttons_foreign", &foreign, sizeof(foreign));
 	if (steps == 0) {
 		return;
 	}
