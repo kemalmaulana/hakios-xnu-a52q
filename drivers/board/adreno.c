@@ -2097,6 +2097,7 @@ static bool gmu_start_legacy(void);
 static void gmu_force_off_legacy(void);
 static bool gbif_probe_legacy(void);
 static bool core_space_legacy(void);
+static bool gpu_set_legacy(void);
 static struct block gpu;                /* (defined with its registers further down) */
 static bool gmu_boot_oob_legacy(void);
 static void gmu_slumber_legacy(void);
@@ -3390,6 +3391,52 @@ core_space_legacy(void)
 	return true;
 }
 
+/*
+ * THE FIRST ACCESS TO THE 3D CORE'S REGISTERS (spec 045 section 3.3, G8f), only when the GMU has been asked for its power
+ * (adreno_gx=1) and the switch says it has it: the GMU is asked to keep the core on for us (GPU_SET, the OOB of the 3D core:
+ * request bit 16, answer bit 24; released with bit 24 at the stop), then four registers are read one by one, watched, and
+ * the bus interface's halts are written to 0 and read back (as Linux's hw_init does first). Nothing is written to the core
+ * but those two halt registers; no microcode, no ring, no zap shader.
+ */
+static bool
+gpu_set_legacy(void)
+{
+	uint32_t info = 0;
+
+	if (!gx_booted || !(get(&gpucc, "gx_gdscr", GPUCC_GX_GDSCR) & GDSC_POWER_ON)) {
+		printf("adreno: %u: the 3D core has no power (adreno_gx=1 asks the GMU for it): its registers are not read\n", step);
+		return true;
+	}
+	announce("G8f, THE FIRST ACCESS TO THE 3D CORE'S REGISTERS: ask the GMU to keep the core on for us (GPU_SET: request bit "
+	    "16, answer bit 24), then read four of its registers one by one");
+	core_is_on = true;      /* (before the request: the stop then releases it, with bit 24) */
+	put(&gmu, "host2gmu_intr_set (GPU_SET)", GMU_HOST2GMU_INTR_SET, 1u << 16);
+	for (int i = 0; i < 1000 && !(info & (1u << 24)); i++) {
+		sleep_us(100);
+		info = rdw(&gmu, GMU_GMU2HOST_INTR_INFO);
+	}
+	if (!(info & (1u << 24))) {
+		printf("adreno: %u: gmu2host_intr_info %#x: NO ANSWER to GPU_SET within 100 ms: the 3D core's registers are not read\n",
+		    step, info);
+		return false;
+	}
+	put(&gmu, "gmu2host_intr_clr", GMU_GMU2HOST_INTR_CLR, 1u << 24);
+	printf("adreno: %u: THE GMU ANSWERED GPU_SET (gmu2host_intr_info %#x)\n", step, info);
+	get(&gpucc, "gx_gdscr", GPUCC_GX_GDSCR);
+	get(&gpu, "rbbm_status (the first read of the 3D core's registers)", RBBM_STATUS);
+	get(&gpu, "rbbm_int_0_status", RBBM_INT_0_STATUS);
+	get(&gpu, "rbbm_clock_cntl", RBBM_CLOCK_CNTL);
+	get(&gpu, "cp_rb_base", CP_RB_BASE);
+	put(&gbif, "halt", GBIF_HALT, 0);
+	put(&gpu, "rbbm_gbif_halt", RBBM_GBIF_HALT, 0);
+	get(&gbif, "halt", GBIF_HALT);
+	get(&gpu, "rbbm_gbif_halt", RBBM_GBIF_HALT);
+	get(&gpu, "rbbm_gbif_halt_ack", RBBM_GBIF_HALT_ACK);
+	get(&smmu, "sgfsr", SMMU_SGFSR);
+	printf("adreno: %u: THE 3D CORE HAS POWER AND ANSWERS: its registers read; nothing runs\n", step);
+	return !space_faulted(&core_space);
+}
+
 static bool
 step_core_space(void)
 {
@@ -3399,7 +3446,10 @@ step_core_space(void)
 	uint64_t kernels;
 
 	if (GEN1) {
-		return gbif_probe_legacy() && core_space_legacy();      /* (G8b: the first look at the bus interface; G8c: the 3D core's memory and SMMU context) */
+		/* (G8b: the first look at the bus interface, for a core without power; G8c: the memory and the SMMU context; G8f: with power: GPU_SET and the first reads) */
+		bool powered = gx_booted && (rdw(&gpucc, GPUCC_GX_GDSCR) & GDSC_POWER_ON);
+
+		return (powered || gbif_probe_legacy()) && core_space_legacy() && gpu_set_legacy();
 	}
 	if (!cx_ready() || !core_is_on) {
 		return false;
@@ -4008,7 +4058,7 @@ gpu_block_stop(void)
 		    rd(gbif.base + GBIF_HALT_ACK));
 	}
 	if (core_is_on) {
-		put(&gmu, "host2gmu_intr_set", GMU_HOST2GMU_INTR_SET, 1u << 31);
+		put(&gmu, "host2gmu_intr_set", GMU_HOST2GMU_INTR_SET, 1u << (GEN1 ? 24 : 31));      /* (the legacy GMU's release of GPU_SET is bit 24: bit 31 is its DCVS ack) */
 		core_is_on = false;
 	}
 	if (gmu_talks) {
