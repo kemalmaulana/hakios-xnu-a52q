@@ -78,6 +78,8 @@
  *   adreno_watch=S     after the last step, say once a second for S seconds (default 20) that
  *                      the machine is still alive, and what was written last
  *   adreno_return=1    when all is over, go back to the loader instead of starting the system
+ *   adreno_gx=1        a legacy-GMU board (A618): once the GMU's firmware runs, ask it to power the 3D core (the
+ *                      "boot" request: the first time the core can get power; spec 045 G8d). Default 0
  *   display_probe=1    before any step: read what the firmware left the display controller
  *                      doing (display_probe() below; two clocks are turned on, nothing else written)
  * The system does not go on starting until all of this is over, so that the end of the log is
@@ -122,6 +124,7 @@ static const struct adreno_board_profile *gpu_profile;
 #define FW_ZAP_MDT              (gpu_profile ? gpu_profile->zap_mdt : "a660_zap.mdt")
 
 static uint32_t last_step, skip_steps, pause_ms = 2200, fine, watch_seconds = 20;
+static uint32_t adreno_gx;              /* boot-arg adreno_gx=1: the boot request to the legacy GMU (spec 045 G8d) */
 #define ADRENO_GEN1_LAST_STEP 18 /* raised by each stage of spec 034 section 3: G2 (step 3, reads) 2 to 3; G3a (step 4, CX switch) 3 to 4; G3b (step 5, clocks) 4 to 5; G4 (steps 6-9, reads of the GMU, RSCC and SMMU) 5 to 9; G5 (step 10, two words of the GMU's data memory) 9 to 10; G6a (step 11, TrustZone is asked which calls exist) 10 to 11; G6 (step 12, the zap shader's signature to TrustZone) 11 to 12; G7a (steps 13-14: the legacy GMU's raw firmware into its code and data memory, no GMU memory or SMMU yet; spec 044) 12 to 14; G7b (step 15 on a legacy GMU: only the RSCC program is written, the processor stays in reset; spec 044) 14 to 15; G7e (step 16 on a legacy GMU: every start register written, the HFI v1 table in memory, the processor still in reset; spec 044) 15 to 16; G7f (the release) at the same cap; G7g (step 17 on a legacy GMU: the first HFI messages, INIT and FW_VERSION) 16 to 17; G8a (step 17 on a legacy GMU: also PERF_TABLE v1, BW_TABLE and TEST, and reads of the mailbox; spec 045) at the same cap; G8b (step 18 on a legacy GMU: the first reads of GBIF and its halt handshake, 3D core off) 17 to 18 */
 static uint32_t step;                   /* the one being performed */
 static uint32_t speed_bin;              /* which of the GPUs of this kind the fuses say this is (step 2) */
@@ -1815,6 +1818,7 @@ static unsigned gmu_block_count;
 static const uint8_t *gmu_firmware;
 static uint64_t gmu_firmware_size;
 static bool gmu_space_is_on, gmu_runs, gmu_talks, core_is_on, rsc_awake, cx_off;
+static bool gx_booted;                  /* the legacy GMU was asked to boot the 3D core (G8d): every stop path takes it down */
 static void gmu_post_mortem(void);
 
 static bool
@@ -2093,6 +2097,10 @@ static bool gmu_start_legacy(void);
 static void gmu_force_off_legacy(void);
 static bool gbif_probe_legacy(void);
 static bool core_space_legacy(void);
+static struct block gpu;                /* (defined with its registers further down) */
+static bool gmu_boot_oob_legacy(void);
+static void gmu_slumber_legacy(void);
+static bool core_bus_halt(bool for_good);
 
 /*
  * Everything the vendor's driver writes before it lets the processor go (a6xx_gmu_register_config,
@@ -2416,6 +2424,66 @@ gmu_pdc_legacy(void)
 	return true;
 }
 
+/* What can be read of the 3D core's power without touching its block; the clocks only when its switch says it has power. */
+static void
+gx_report(const char *when)
+{
+	printf("adreno: %u: the 3D core's power, %s:\n", step, when);
+	if (get(&gpucc, "gx_gdscr", GPUCC_GX_GDSCR) & GDSC_POWER_ON) {
+		printf("adreno: %u: THE 3D CORE'S SWITCH SAYS IT HAS POWER\n", step);
+		printf("adreno: %u: gx_gfx3d clock %u Hz, gx_gmu clock %u Hz\n", step, measure_quietly(GPUCC_DEBUG_GX_GFX3D),
+		    measure_quietly(GPUCC_DEBUG_GX_GMU));
+	}
+	get(&gmu, "sptprac_pwr_clk_status", GMU_SPTPRAC_PWR_CLK_STATUS);
+	get(&gmu, "rpmh_power_state", GMU_RPMH_POWER_STATE);
+	get(&gpucc, "gx_domain_misc", GPUCC_GX_DOMAIN_MISC);
+	get(&gmu, "ao_gpu_cx_busy_status", GMU_AO_GPU_CX_BUSY_STATUS);
+	get(&smmu, "sgfsr", SMMU_SGFSR);
+}
+
+/*
+ * THE FIRST TIME THE 3D CORE CAN GET POWER (spec 045 section 3.3, G8d): the legacy GMU is asked to boot the GPU (Linux
+ * a6xx_gmu_gfx_rail_on): the mailbox says "no slumber option", the lowest GX and MX vote index (2: 267 MHz, vote 0x00400202),
+ * and request bit 22 is raised; the answer is bit 30 of gmu2host_intr_info (raw status, G8a). Nothing of the 3D core's block
+ * is touched. gx_booted is set BEFORE the request, so that every stop path (and a panic) takes the core down again.
+ */
+static bool
+gmu_boot_oob_legacy(void)
+{
+	uint32_t info = 0;
+
+	need(&gpu);             /* (the stop paths halt the bus interface with raw accesses: both blocks mapped first, spec 045 3.1) */
+	need(&gbif);
+	announce("G8d, THE FIRST TIME THE 3D CORE CAN GET POWER: ask the legacy GMU to boot the GPU (mailbox: no slumber option, "
+	    "lowest GX and MX votes; request bit 22, answer bit 30); nothing of the 3D core's block is touched");
+	gx_report("before the request");
+	put(&gmu, "boot_slumber_option", GMU_BOOT_SLUMBER_OPTION, 0);
+	put(&gmu, "gx_vote_idx", GMU_GX_VOTE_IDX, 2);
+	put(&gmu, "mx_vote_idx", GMU_MX_VOTE_IDX, 2);
+	if (get(&gmu, "boot_slumber_option", GMU_BOOT_SLUMBER_OPTION) != 0 || get(&gmu, "gx_vote_idx", GMU_GX_VOTE_IDX) != 2 ||
+	    get(&gmu, "mx_vote_idx", GMU_MX_VOTE_IDX) != 2) {
+		printf("adreno: %u: the mailbox does not hold what was written: no request\n", step);
+		return false;
+	}
+	gx_booted = true;
+	put(&gmu, "host2gmu_intr_set (the boot request)", GMU_HOST2GMU_INTR_SET, 1u << 22);
+	for (int i = 0; i < 1000 && !(info & (1u << 30)); i++) {
+		sleep_us(100);
+		info = rdw(&gmu, GMU_GMU2HOST_INTR_INFO);
+	}
+	if (info & (1u << 30)) {
+		put(&gmu, "gmu2host_intr_clr", GMU_GMU2HOST_INTR_CLR, 1u << 30);
+	}
+	printf("adreno: %u: gmu2host_intr_info %#x after the request: %s\n", step, info,
+	    (info & (1u << 30)) ? "THE GMU ANSWERED THE BOOT REQUEST (bit 30)" : "NO ANSWER within 100 ms");
+	gx_report("at once");
+	sleep_us(1000);
+	gx_report("1 ms later");
+	sleep_us(100000);
+	gx_report("100 ms later");
+	return (info & (1u << 30)) != 0;
+}
+
 /*
  * The legacy GMU's start, rehearsed (Linux a6xx_gmu_fw_start and a6xx_hfi_start_v1's table; vendor's a6xx_gmu_register_config
  * and a6xx_gmu_power_config; spec 044 sections 3.4 and 3.7, G7e): the interrupts masked, the message table (HFI v1, two
@@ -2547,6 +2615,9 @@ gmu_start_legacy(void)
 		return false;
 	}
 	printf("adreno: %u: THE LEGACY GMU'S FIRMWARE RUNS (cm3_fw_init_result 0xbabeface)\n", step);
+	if (adreno_gx && !gmu_boot_oob_legacy()) {      /* (G8d: only with adreno_gx=1) */
+		return false;
+	}
 	put(&gmu, "hfi_ctrl_init", GMU_HFI_CTRL_INIT, 1);
 	if (!wait_for(&gmu, GMU_HFI_CTRL_STATUS, 1, 1, 500)) {
 		get(&gmu, "hfi_ctrl_status", GMU_HFI_CTRL_STATUS);
@@ -3802,6 +3873,13 @@ stale_stop(void)
 	need(&rscc);
 	need(&pdc);             /* (rdw() below reads it without mapping it first) */
 	put(&gmu, "cm3_sysreset", GMU_CM3_SYSRESET, 1);
+	if (GEN1 && (rdw(&gpucc, GPUCC_GX_GDSCR) & GDSC_POWER_ON)) {
+		/* (a 3D core left with power by a kernel that was asked to boot it: its bus interface halted before its rail goes) */
+		need(&gpu);
+		need(&gbif);
+		printf("adreno: %u: THE 3D CORE HAS POWER (left by an earlier kernel): its bus interface halted: %s\n", step,
+		    core_bus_halt(true) ? "acknowledged" : "NOT ACKNOWLEDGED");
+	}
 	gx_off();
 	/* (on the legacy GMU only if its PDC has been programmed, spec 044 G7d: else nothing may hand the RSC to the sequencer) */
 	bool pdc_ready = !GEN1 || rdw(&pdc, PDC_GPU_ENABLE) == 0x80000001;
@@ -3944,9 +4022,18 @@ gpu_block_stop(void)
 	}
 	if (gmu_runs) {
 		if (GEN1) {
+			if (gx_booted) {
+				gmu_slumber_legacy();   /* (G8d: the 3D core was asked for: the GMU takes it down) */
+			}
 			gmu_force_off_legacy();         /* (the legacy GMU takes no "slumber" message: spec 044 section 3.6) */
 		}
 		put(&gmu, "cm3_sysreset", GMU_CM3_SYSRESET, 1);
+		if (GEN1 && gx_booted) {
+			/* (the bus interface halted before the core's rail is taken away; the 3D core's side too while it has power) */
+			printf("adreno: %u: the bus interface halt: %s\n", step,
+			    core_bus_halt((rdw(&gpucc, GPUCC_GX_GDSCR) & GDSC_POWER_ON) != 0) ? "acknowledged" : "NOT ACKNOWLEDGED");
+			gx_booted = false;
+		}
 		gmu_runs = false;
 		gx_off();                               /* (a GMU that has slumbered has done it itself) */
 		core_runs = false;                      /* (no register of the 3D core is to be reached from here on) */
@@ -4035,6 +4122,9 @@ hakios_adreno_quiesce(void)
 	if (gmu_runs) {
 		wr(gmu.base + GMU_CM3_SYSRESET, 1);
 		gmu_runs = false;
+	}
+	if (GEN1 && gx_booted && gpu.base != 0 && gbif.base != 0 && (rd(gpucc.base + GPUCC_GX_GDSCR) & GDSC_POWER_ON)) {
+		core_bus_halt(true);    /* (a panic or a return with the 3D core powered: its bus interface halted for good) */
 	}
 	if (core_runs) {
 		/*
@@ -4133,6 +4223,36 @@ gmu_force_off_legacy(void)
 	}
 	put(&gmu, "ahb_fence_status_clr", GMU_AHB_FENCE_STATUS_CLR, 7);
 	put(&gmu, "ao_ahb_fence_ctrl", GMU_AO_AHB_FENCE_CTRL, 0);
+}
+
+/*
+ * Leaving the boot mode and asking the legacy GMU to slumber (spec 045 section 3.1 (1) step 5; Linux a6xx_gmu_notify_slumber
+ * and the vendor's a6xx_gmu_suspend): the GMU then takes the 3D core's rail down itself (rpmh_power_state 0x0f). What is not
+ * waited for: whatever the GMU does not finish in the time, gx_off() and the reset after it take care of.
+ */
+static void
+gmu_slumber_legacy(void)
+{
+	uint32_t info = 0;
+
+	put(&gmu, "host2gmu_intr_set (leave the boot mode)", GMU_HOST2GMU_INTR_SET, 1u << 30);
+	put(&gmu, "boot_slumber_option", GMU_BOOT_SLUMBER_OPTION, 1);
+	put(&gmu, "host2gmu_intr_set (the slumber request)", GMU_HOST2GMU_INTR_SET, 1u << 22);
+	for (int i = 0; i < 100 && !(info & (1u << 30)); i++) {
+		sleep_us(100);
+		info = rdw(&gmu, GMU_GMU2HOST_INTR_INFO);
+	}
+	if (info & (1u << 30)) {
+		put(&gmu, "gmu2host_intr_clr", GMU_GMU2HOST_INTR_CLR, 1u << 30);
+		put(&gmu, "host2gmu_intr_set (the slumber is taken)", GMU_HOST2GMU_INTR_SET, 1u << 30);
+	}
+	printf("adreno: %u: the slumber request: gmu2host_intr_info %#x (%s)\n", step, info,
+	    (info & (1u << 30)) ? "answered" : "NOT ANSWERED within 10 ms");
+	sleep_us(2000);
+	get(&gmu, "rpmh_power_state (expect 0xf after a slumber)", GMU_RPMH_POWER_STATE);
+	get(&gmu, "sptprac_pwr_clk_status", GMU_SPTPRAC_PWR_CLK_STATUS);
+	get(&gmu, "ao_gpu_cx_busy_status", GMU_AO_GPU_CX_BUSY_STATUS);
+	get(&gpucc, "gx_gdscr", GPUCC_GX_GDSCR);
 }
 
 #define GPU_RECOVERIES          64                      /* at most in one run: a program that hangs every submission fills no log with this */
@@ -5369,6 +5489,7 @@ hakios_adreno_init(void)
 		keep = 1;
 	}
 	PE_parse_boot_argn("adreno_skip", &skip_steps, sizeof(skip_steps));
+	PE_parse_boot_argn("adreno_gx", &adreno_gx, sizeof(adreno_gx));
 	if (PE_parse_boot_argn("adreno_only", &only, sizeof(only)) && only > 0 && only <= STEPS) {
 		last_step = only;
 		skip_steps = ~(1u << only);
