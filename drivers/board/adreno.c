@@ -3563,6 +3563,14 @@ zap_load_legacy(void)
 		printf("adreno: %u: the zap shader is not loaded (adreno_zap=1 asks for it)\n", step);
 		return true;
 	}
+	if (adreno_zap == 2) {
+		/* (experiment: ONLY the call that hung at the first attempt, with the 3D core without power: does it return?) */
+		announce("EXPERIMENT adreno_zap=2: only PAS_SHUTDOWN for the GPU's image, the 3D core without power");
+		get(&gpucc, "gx_gdscr", GPUCC_GX_GDSCR);
+		printf("adreno: %u: %s\n", step, zap_unload() ? "THE CALL RETURNED: TrustZone has given up what it had (it says so with none, too)" :
+		    "THE CALL RETURNED WITH AN ERROR");
+		return true;
+	}
 	if (!cx_ready() || !core_is_on || zap == 0) {
 		printf("adreno: %u: needs the 3D core powered and held (adreno_gx=1, step 18) and the board's zap-memory\n", step);
 		return false;
