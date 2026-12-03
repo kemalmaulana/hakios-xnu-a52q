@@ -3608,6 +3608,7 @@ stale_stop(void)
 	}
 	need(&gmu);
 	need(&rscc);
+	need(&pdc);             /* (rdw() below reads it without mapping it first) */
 	put(&gmu, "cm3_sysreset", GMU_CM3_SYSRESET, 1);
 	gx_off();
 	/* (on the legacy GMU only if its PDC has been programmed, spec 044 G7d: else nothing may hand the RSC to the sequencer) */
@@ -3735,7 +3736,7 @@ gpu_block_stop(void)
 		space_faulted(&gmu_space);
 		space_off(&gmu_space, GMU_MATCH);
 		gmu_space_is_on = false;
-		power_off = true;
+		power_off = !GEN1;      /* (spec 044, G7f experiment (b): a legacy GMU's run leaves CX on, as the earlier stops do; the next step 4 takes it down) */
 	}
 	if (second_space_is_on) {
 		space_faulted(&second_space);
