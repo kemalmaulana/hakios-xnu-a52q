@@ -122,7 +122,7 @@ static const struct adreno_board_profile *gpu_profile;
 #define FW_ZAP_MDT              (gpu_profile ? gpu_profile->zap_mdt : "a660_zap.mdt")
 
 static uint32_t last_step, skip_steps, pause_ms = 2200, fine, watch_seconds = 20;
-#define ADRENO_GEN1_LAST_STEP 12 /* raised by each stage of spec 034 section 3: G2 (step 3, reads) 2 to 3; G3a (step 4, CX switch) 3 to 4; G3b (step 5, clocks) 4 to 5; G4 (steps 6-9, reads of the GMU, RSCC and SMMU) 5 to 9; G5 (step 10, two words of the GMU's data memory) 9 to 10; G6a (step 11, TrustZone is asked which calls exist) 10 to 11; G6 (step 12, the zap shader's signature to TrustZone) 11 to 12 */
+#define ADRENO_GEN1_LAST_STEP 14 /* raised by each stage of spec 034 section 3: G2 (step 3, reads) 2 to 3; G3a (step 4, CX switch) 3 to 4; G3b (step 5, clocks) 4 to 5; G4 (steps 6-9, reads of the GMU, RSCC and SMMU) 5 to 9; G5 (step 10, two words of the GMU's data memory) 9 to 10; G6a (step 11, TrustZone is asked which calls exist) 10 to 11; G6 (step 12, the zap shader's signature to TrustZone) 11 to 12; G7a (steps 13-14: the legacy GMU's raw firmware into its code and data memory, no GMU memory or SMMU yet; spec 044) 12 to 14 */
 static uint32_t step;                   /* the one being performed */
 static uint32_t speed_bin;              /* which of the GPUs of this kind the fuses say this is (step 2) */
 static uint32_t newest_step;            /* the highest one asked for: the one that has not been seen to work */
@@ -1752,6 +1752,8 @@ step_zap_signature(void)
 #define GMU_HFI_ADDRESS         0x60006000u
 #define GMU_STREAM              5
 #define GMU_MATCH               1               /* entry of the stream table; 0 is kept for the 3D core */
+#define GMU_GEN1_DTCM_ADDRESS   0x00040000u     /* a6xx_gmu_fw_load: the data memory before the 650 family */
+#define GMU_RAW_MAX             0x8000u         /* the legacy GMU's firmware: one raw image of code then data memory */
 
 struct gmu_firmware_block {
 	uint32_t address, size, type, value;
@@ -1778,6 +1780,33 @@ step_gmu_space(void)
 {
 	if (!cx_ready()) {
 		return false;
+	}
+	if (GEN1) {
+		uint32_t sp, start;
+
+		announce("find the legacy GMU's firmware in the small image and check its form: one raw image of its code "
+		    "and data memory; no memory for the GMU and no SMMU context yet (spec 044, G7c)");
+		gmu_firmware = image_file(gpu_profile->firmware_directory, FW_GMU, &gmu_firmware_size);
+		if (gmu_firmware == NULL) {
+			return false;
+		}
+		if (gmu_firmware_size < 8 || gmu_firmware_size > GMU_RAW_MAX || (gmu_firmware_size & 3)) {
+			printf("adreno: %u: %llu bytes: not a legacy GMU image (at most %#x, whole words)\n", step,
+			    gmu_firmware_size, GMU_RAW_MAX);
+			gmu_firmware = NULL;
+			return false;
+		}
+		memcpy(&sp, gmu_firmware, 4);
+		memcpy(&start, gmu_firmware + 4, 4);
+		if (sp - GMU_GEN1_DTCM_ADDRESS > GMU_TCM_SIZE || !(start & 1) || start >= GMU_TCM_SIZE) {
+			printf("adreno: %u: its first two words are not a stack in the data memory and a start in the code "
+			    "memory: not the legacy form\n", step);
+			gmu_firmware = NULL;
+			return false;
+		}
+		printf("adreno: %u: a raw image of %llu bytes, stack in the data memory, start in the code memory: the "
+		    "legacy form\n", step, gmu_firmware_size);
+		return true;
 	}
 	announce("find the GMU's firmware, fw/a660_gmu.bin, in the small image, and make the memory it asks for");
 	gmu_firmware = image_file(gpu_profile ? gpu_profile->firmware_directory : "fw", FW_GMU, &gmu_firmware_size);
@@ -1822,6 +1851,60 @@ step_gmu_space(void)
 
 #define GMU_ITCM                GMU_WORD(0x0c00)
 
+/*
+ * The legacy GMU's firmware is one raw image (a6xx_gmu_fw_load with gmu->legacy; vendor's _load_legacy_gmu_fw):
+ * written from the code memory's first word on, its second 16K lands in the data memory (+ 0x7000). The
+ * processor is held in reset throughout and stays so (spec 044, G7a).
+ */
+static bool
+gmu_firmware_raw(void)
+{
+	uint32_t words = (uint32_t)(gmu_firmware_size / 4), wrong_code = 0, wrong_data = 0;
+
+	announce("load the legacy GMU's firmware through its registers: the GMU's block + 0x3000 on (its code "
+	    "memory, not written before) into + 0x7000 on (its data memory); its processor stays in reset");
+	if (get(&gmu, "cm3_fw_init_result", GMU_CM3_FW_INIT_RESULT) == 0xbabeface) {
+		printf("adreno: %u: firmware is running in the GMU: leaving its memory alone\n", step);
+		return false;
+	}
+	put(&gmu, "cm3_sysreset", GMU_CM3_SYSRESET, 1);
+	if (get(&gmu, "cm3_sysreset", GMU_CM3_SYSRESET) != 1) {
+		printf("adreno: %u: the GMU's processor is not held in reset: not loading\n", step);
+		return false;
+	}
+	snprintf(last_write, sizeof(last_write), "step %u is writing the legacy GMU's firmware", step);
+	for (uint32_t i = 0; i < words; i++) {
+		uint32_t word;
+
+		memcpy(&word, gmu_firmware + 4 * i, sizeof(word));
+		watch(gmu.name, gmu.phys + GMU_ITCM + 4 * i);
+		wr(gmu.base + GMU_ITCM + 4 * i, word);
+		watch(NULL, 0);
+	}
+	snprintf(last_write, sizeof(last_write), "step %u wrote the legacy GMU's firmware (%u words)", step, words);
+	for (uint32_t i = 0; i < words; i++) {
+		uint32_t word;
+
+		memcpy(&word, gmu_firmware + 4 * i, sizeof(word));
+		if (rdw(&gmu, GMU_ITCM + 4 * i) != word) {
+			if (4 * i < GMU_TCM_SIZE) {
+				wrong_code++;
+			} else {
+				wrong_data++;
+			}
+		}
+	}
+	if (wrong_code || wrong_data) {
+		printf("adreno: %u: words that do not read back as written: %u in the code memory (+ 0x3000), %u in the "
+		    "data memory (+ 0x7000), of %u\n", step, wrong_code, wrong_data, words);
+		return false;
+	}
+	printf("adreno: %u: THE LEGACY GMU'S FIRMWARE IS LOADED: %u words from %#x on read back as written; its "
+	    "processor stays in reset (cm3_sysreset %#x)\n", step, words, gmu.phys + GMU_ITCM,
+	    rdw(&gmu, GMU_CM3_SYSRESET));
+	return true;
+}
+
 static bool
 step_gmu_firmware(void)
 {
@@ -1829,6 +1912,9 @@ step_gmu_firmware(void)
 
 	if (!cx_ready() || gmu_firmware == NULL) {
 		return false;
+	}
+	if (GEN1) {
+		return gmu_firmware_raw();
 	}
 	announce("load the GMU's firmware: its first 16K of code and of data through the GMU's registers (its block "
 	    "+ 0x3000 and + 0x7000), the rest into the memory just made");
