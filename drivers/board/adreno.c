@@ -2084,6 +2084,7 @@ static bool gmu_rscc_legacy(void);
 static bool gmu_pdc_look(void);
 static bool gmu_pdc_legacy(void);
 static bool gmu_start_legacy(void);
+static void gmu_force_off_legacy(void);
 
 /*
  * Everything the vendor's driver writes before it lets the processor go (a6xx_gmu_register_config,
@@ -2434,7 +2435,7 @@ gmu_start_legacy(void)
 		{ "dcache_config", GMU_DCACHE_CONFIG, 1, 0 },
 		{ "pwr_col_inter_frame_ctrl", GMU_PWR_COL_INTER_FRAME_CTRL, 0x9c40400, 0xffffffff },
 	};
-	uint32_t wrong = 0;
+	uint32_t wrong = 0, result = 0;
 
 	if (!cx_ready() || !gmu_space_is_on || !rsc_awake) {
 		printf("adreno: %u: needs CX, the GMU's SMMU stream and the awake RPMh channel: steps 4, 13 and 15\n", step);
@@ -2512,7 +2513,46 @@ gmu_start_legacy(void)
 	}
 	printf("adreno: %u: THE LEGACY GMU IS SET UP FOR ITS START: %u registers and the message table written, read back; its "
 	    "processor is still in reset\n", step, (unsigned)(sizeof(registers) / sizeof(registers[0])) + 6);     /* (+ the four interrupt registers, the SFR address and the RPMh control) */
-	return true;
+
+	/* G7f: THE FIRST RUN of the legacy GMU's processor (spec 044): the one new action */
+	announce("let the legacy GMU's processor go: reset 1, response 0, reset 0; then wait for its firmware to say it has "
+	    "started (0xbabeface); then ask for its message queues. Interrupts masked, the 3D core off");
+	gmu_runs = true;                /* (before the release: the stop paths then always reset it) */
+	put(&gmu, "cm3_sysreset", GMU_CM3_SYSRESET, 1);
+	put(&gmu, "pwr_col_cp_resp", GMU_PWR_COL_CP_RESP, 0);
+	put(&gmu, "cm3_sysreset", GMU_CM3_SYSRESET, 0);
+	for (int i = 0; i < 5000 && result != 0xbabeface; i++) {
+		sleep_us(100);
+		result = rdw(&gmu, GMU_CM3_FW_INIT_RESULT);
+	}
+	get(&gmu, "cm3_fw_init_result", GMU_CM3_FW_INIT_RESULT);
+	get(&gmu, "ao_host_interrupt_status", GMU_AO_HOST_INTERRUPT_STATUS);
+	get(&gmu, "rpmh_power_state", GMU_RPMH_POWER_STATE);
+	get(&gmu, "sptprac_pwr_clk_status", GMU_SPTPRAC_PWR_CLK_STATUS);
+	get(&gmu, "ao_gpu_cx_busy_status", GMU_AO_GPU_CX_BUSY_STATUS);
+	get(&gmu, "general_7", GMU_GENERAL_7);
+	get(&gpucc, "gx_gdscr", GPUCC_GX_GDSCR);
+	if (result != 0xbabeface) {
+		space_faulted(&gmu_space);
+		get(&smmu, "sgfsr", SMMU_SGFSR);
+		printf("adreno: %u: THE LEGACY GMU'S FIRMWARE DOES NOT START (result %#x)\n", step, result);
+		return false;
+	}
+	printf("adreno: %u: THE LEGACY GMU'S FIRMWARE RUNS (cm3_fw_init_result 0xbabeface)\n", step);
+	put(&gmu, "hfi_ctrl_init", GMU_HFI_CTRL_INIT, 1);
+	if (!wait_for(&gmu, GMU_HFI_CTRL_STATUS, 1, 1, 500)) {
+		get(&gmu, "hfi_ctrl_status", GMU_HFI_CTRL_STATUS);
+		get(&gmu, "cm3_fw_init_result", GMU_CM3_FW_INIT_RESULT);
+		space_faulted(&gmu_space);
+		printf("adreno: %u: the GMU does not start its message queues\n", step);
+		return false;
+	}
+	get(&gmu, "hfi_ctrl_status", GMU_HFI_CTRL_STATUS);
+	get(&gmu, "hfi_version_info", GMU_HFI_VERSION_INFO);
+	get(&gpucc, "gx_gdscr", GPUCC_GX_GDSCR);
+	get(&smmu, "sgfsr", SMMU_SGFSR);
+	printf("adreno: %u: THE LEGACY GMU'S MESSAGE QUEUES ARE UP\n", step);
+	return !space_faulted(&gmu_space);
 }
 
 static bool
@@ -3667,6 +3707,9 @@ gpu_block_stop(void)
 		gmu_talks = false;
 	}
 	if (gmu_runs) {
+		if (GEN1) {
+			gmu_force_off_legacy();         /* (the legacy GMU takes no "slumber" message: spec 044 section 3.6) */
+		}
 		put(&gmu, "cm3_sysreset", GMU_CM3_SYSRESET, 1);
 		gmu_runs = false;
 		gx_off();                               /* (a GMU that has slumbered has done it itself) */
@@ -3835,6 +3878,27 @@ hakios_adreno_quiesce(void)
 #define RBBM_INT_CLEAR_CMD      GPU_WORD(0x0037)        /* the bits of rbbm_int_0_status written here are forgotten */
 #define GMU_PWR_COL_KEEPALIVE   GMU_WORD(0x50c3)        /* a6xx_gmu.xml; 1: the GMU keeps the core powered, whatever it makes of it */
 #define GMU_AHB_FENCE_STATUS_CLR GMU_WORD(0x9314)       /* the bits of ahb_fence_status written here are forgotten */
+
+/*
+ * What the legacy GMU is told before its processor is held in reset again (Linux a6xx_gmu_force_off, without its
+ * SPTPRAC, GBIF and 3D-reset parts: the 3D core is not on in G7; spec 044 section 3.6): the keep-alive withdrawn, its
+ * interrupts masked, no vote of its own left outstanding in RPMh, the AHB fence cleared.
+ */
+static void
+gmu_force_off_legacy(void)
+{
+	put(&gmu, "pwr_col_keepalive", GMU_PWR_COL_KEEPALIVE, 0);
+	put(&gmu, "ao_host_interrupt_mask", GMU_AO_HOST_INTERRUPT_MASK, 0xffffffff);
+	put(&gmu, "gmu2host_intr_mask", GMU_GMU2HOST_INTR_MASK, 0xffffffff);
+	for (uint32_t tcs = 0; tcs < 4; tcs++) {
+		if (!wait_for(&rscc, RSCC_TCS0_DRV0_STATUS + 4 * 0xa8 * tcs, 1, 1, 10)) {
+			printf("adreno: %u: RPMh still has a vote of the GMU outstanding (tcs %u)\n", step, tcs);
+		}
+	}
+	put(&gmu, "ahb_fence_status_clr", GMU_AHB_FENCE_STATUS_CLR, 7);
+	put(&gmu, "ao_ahb_fence_ctrl", GMU_AO_AHB_FENCE_CTRL, 0);
+}
+
 #define GPU_RECOVERIES          64                      /* at most in one run: a program that hangs every submission fills no log with this */
 
 static bool gpu_kept;
