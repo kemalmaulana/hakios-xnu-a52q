@@ -679,6 +679,25 @@ hakios_drivers_init(void)
 	if (KCONFIG_OFF[0] != 0) {
 		hakios_say("kconfig: made of %s, without %s\n", KCONFIG_MADE_OF, KCONFIG_OFF);
 	}
+	/*
+	 * The loader's DMA window (boot args lowdma=ADDRESS lowdma_mb=MB) is RAM that is not the kernel's own. A driver that maps it
+	 * with ml_io_map_unmappable(..., VM_WIMG_WCOMB) must get Normal non-cacheable memory, not Device: a memcpy, a bzero or any
+	 * unaligned access to Device memory is an alignment fault (stage 4's first data boot panicked copying a frame out of it).
+	 * wimg_to_pte() in the pmap (patch 0002) takes the range from these two, and nothing set them, so the window was Device.
+	 */
+	{
+		extern uint64_t hakios_normal_nc_lo, hakios_normal_nc_hi;
+		uint64_t dma_base = 0;
+		uint32_t dma_mb = 0;
+
+		if (PE_parse_boot_argn("lowdma", &dma_base, sizeof(dma_base)) && dma_base != 0 &&
+		    PE_parse_boot_argn("lowdma_mb", &dma_mb, sizeof(dma_mb)) && dma_mb != 0) {
+			hakios_normal_nc_lo = dma_base;
+			hakios_normal_nc_hi = dma_base + (uint64_t)dma_mb * 0x100000u;
+			hakios_say("lowdma: %#llx to %#llx is mapped Normal non-cacheable for the drivers' DMA\n",
+			    (unsigned long long)hakios_normal_nc_lo, (unsigned long long)hakios_normal_nc_hi);
+		}
+	}
 	/* what everything else reads */
 	hakios_input_init();           /* /dev/hakios-touch: the queue every source of touches and keys feeds */
 	if (CONFIG_IOKIT_HID_RESOURCE) {
