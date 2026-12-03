@@ -9,7 +9,7 @@
 
 	// Nothing yet: a feature is listed once its driver has been seen to work on this board
 	// (Documentation/porting.md goes through them in the order to try).
-	features = "haptic-coindc", "buttons-pmic";   // buttons-pmic: still only with buttons=1 (staged, spec 011)
+	features = "haptic-coindc", "buttons-pmic", "gpu-a630";   // buttons-pmic: still only with buttons=1 (staged, spec 011)
 
 	// The panel: ss_dsi_panel_S6E3FC3_AMS646YD04_FHD ("ss_dsi_panel_S6E3FC3_AMS646YD04_FHD")
 	backlight {
