@@ -382,7 +382,8 @@ usbnet_stage3(uint64_t acked)
 		if (!attached) {
 			tell("usbnet: en2 not attached: enumerating with the data path off\n");
 		} else {
-			net_ok = hakios_net_set_ipv4_unit(2, 0xc0a80702u, 0xffffff00u);
+			/* (0 is success, an errno is a failure) */
+			net_ok = hakios_net_set_ipv4_unit(2, 0xc0a80702u, 0xffffff00u) == 0;
 			if (!net_ok) {
 				tell("usbnet: en2 has no address 192.168.7.2/24: enumerating with the data path off\n");
 			}
