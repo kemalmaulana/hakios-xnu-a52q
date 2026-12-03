@@ -122,7 +122,7 @@ static const struct adreno_board_profile *gpu_profile;
 #define FW_ZAP_MDT              (gpu_profile ? gpu_profile->zap_mdt : "a660_zap.mdt")
 
 static uint32_t last_step, skip_steps, pause_ms = 2200, fine, watch_seconds = 20;
-#define ADRENO_GEN1_LAST_STEP 5 /* raised by each stage of spec 034 section 3: G2 (step 3, reads) 2 to 3; G3a (step 4, CX switch) 3 to 4; G3b (step 5, clocks) 4 to 5 */
+#define ADRENO_GEN1_LAST_STEP 9 /* raised by each stage of spec 034 section 3: G2 (step 3, reads) 2 to 3; G3a (step 4, CX switch) 3 to 4; G3b (step 5, clocks) 4 to 5; G4 (steps 6-9, reads of the GMU, RSCC and SMMU) 5 to 9 */
 static uint32_t step;                   /* the one being performed */
 static uint32_t speed_bin;              /* which of the GPUs of this kind the fuses say this is (step 2) */
 static uint32_t newest_step;            /* the highest one asked for: the one that has not been seen to work */
@@ -1012,6 +1012,10 @@ step_first_words(void)
 		return false;
 	}
 	announce("read registers of the GMU: the first words from the GPU block itself");
+	if (GEN1) {
+		/* the first access to the GMU's block on this SoC: one register that answers whenever CX and its clocks are up */
+		get(&gmu, "always_on_counter_l, the very first read", GMU_ALWAYS_ON_COUNTER_L);
+	}
 	get(&gmu, "cm3_sysreset", GMU_CM3_SYSRESET);
 	get(&gmu, "cm3_boot_config", GMU_CM3_BOOT_CONFIG);
 	get(&gmu, "cm3_fw_init_result", GMU_CM3_FW_INIT_RESULT);
@@ -1039,9 +1043,11 @@ step_first_words(void)
 	}
 
 	announce("read the GPU's bus interface and the CX odds and ends");
-	get(&gbif, "scache_cntl0", GBIF_SCACHE_CNTL0);
-	get(&gbif, "halt", GBIF_HALT);
-	get(&gbif, "halt_ack", GBIF_HALT_ACK);
+	if (!GEN1) {    /* (the A618's GBIF is not read yet: in the 3D core's block) */
+		get(&gbif, "scache_cntl0", GBIF_SCACHE_CNTL0);
+		get(&gbif, "halt", GBIF_HALT);
+		get(&gbif, "halt_ack", GBIF_HALT_ACK);
+	}
 	get(&cx_misc, "system_cache_cntl_0", CX_MISC_SYSTEM_CACHE_CNTL_0);
 	get(&cx_misc, "system_cache_cntl_1", CX_MISC_SYSTEM_CACHE_CNTL_1);
 	return true;
