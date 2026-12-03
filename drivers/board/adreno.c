@@ -122,7 +122,7 @@ static const struct adreno_board_profile *gpu_profile;
 #define FW_ZAP_MDT              (gpu_profile ? gpu_profile->zap_mdt : "a660_zap.mdt")
 
 static uint32_t last_step, skip_steps, pause_ms = 2200, fine, watch_seconds = 20;
-#define ADRENO_GEN1_LAST_STEP 3 /* raised by each stage of spec 034 section 3: G2 (step 3, reads) took it from 2 to 3 */
+#define ADRENO_GEN1_LAST_STEP 5 /* raised by each stage of spec 034 section 3: G2 (step 3, reads) 2 to 3; G3a (step 4, CX switch) 3 to 4; G3b (step 5, clocks) 4 to 5 */
 static uint32_t step;                   /* the one being performed */
 static uint32_t speed_bin;              /* which of the GPUs of this kind the fuses say this is (step 2) */
 static uint32_t newest_step;            /* the highest one asked for: the one that has not been seen to work */
@@ -700,6 +700,10 @@ step_clocks(void)
 		return false;
 	}
 	announce("in the global clock controller: ask for the 300 MHz tap for the GPU; the GPU's bus and memory clocks on");
+	if (gpu_profile->legacy_gmu) {
+		/* mainline sets bits 0-1 of gcc 0x71028 (the GPLL0 active input off); what the firmware left is not known: only read (spec 043) */
+		get(&gcc, "gpu_gpll0 (mainline 0x71028)", 0x71028);
+	}
 	gcc_ours.pll_vote = gcc_ours.pll_vote || !(rd(gcc.base + GCC_PLL_VOTE) & GCC_PLL_VOTE_GPU_DIV);
 	gcc_ours.memnoc = gcc_ours.memnoc || !(rd(gcc.base + GCC_GPU_MEMNOC_GFX_CBCR) & CBCR_ENABLE);
 	gcc_ours.snoc = gcc_ours.snoc || !(rd(gcc.base + GCC_GPU_SNOC_DVM_GFX_CBCR) & CBCR_ENABLE);
@@ -713,11 +717,22 @@ step_clocks(void)
 
 	announce("in the GPU's clock controller: the GMU's clock to 200 MHz, the hub's to 150 MHz");
 	if (!clock_source("gmu_clk_src", GPUCC_GMU_RCGR, RCG_GPLL0_DIV(3)) ||       /* 300 MHz / 1.5 */
-	    !clock_source("hub_clk_src", GPUCC_HUB_RCGR, RCG_GPLL0_DIV(4))) {       /* 300 MHz / 2 */
+	    (!gpu_profile->legacy_gmu && !clock_source("hub_clk_src", GPUCC_HUB_RCGR, RCG_GPLL0_DIV(4)))) {       /* 300 MHz / 2 (the A618 has no hub) */
 		return false;
 	}
 
 	announce("in the GPU's clock controller: the clocks of the GMU and of the SMMU on");
+	if (gpu_profile->legacy_gmu) {
+		/* only the A618's three (spec 043 section 4): the status bits of cxo and cx_gmu are believed; the clock counter's registers are another layout, not ported: no measurement yet */
+		if (!clock_on(&gpucc, "cxo", GPUCC_CXO_CBCR, true) ||
+		    !clock_on(&gpucc, "ahb", GPUCC_AHB_CBCR, false) ||
+		    !clock_on(&gpucc, "cx_gmu", GPUCC_CX_GMU_CBCR, true)) {
+			return false;
+		}
+		get(&gpucc, "gmu_clk_src command", GPUCC_GMU_RCGR);
+		get(&gpucc, "gmu_clk_src source", GPUCC_GMU_RCGR + 4);
+		return true;
+	}
 	if (!clock_on(&gpucc, "cb", GPUCC_CB_CBCR, false) ||
 	    !clock_on(&gpucc, "cxo", GPUCC_CXO_CBCR, true) ||
 	    !clock_on(&gpucc, "ahb", GPUCC_AHB_CBCR, false) ||
