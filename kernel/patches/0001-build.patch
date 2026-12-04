@@ -82,7 +82,7 @@ diff --git a/bsd/conf/Makefile.arm64 b/bsd/conf/Makefile.arm64
 diff --git a/bsd/conf/files b/bsd/conf/files
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -108,6 +108,61 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
+@@ -108,6 +108,68 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
  bsd/dev/unix_startup.c			standard
  
  bsd/dev/monotonic.c         optional config_cpu_counters
@@ -119,6 +119,13 @@ diff --git a/bsd/conf/files b/bsd/conf/files
 +bsd/dev/board/speaker.c	standard
 +bsd/dev/board/guard.c	standard
 +bsd/dev/board/haptic.c	standard
++bsd/dev/board/haptic_coindc.c	standard
++bsd/dev/board/stm_fts.c	standard
++bsd/dev/board/gpi.c	standard
++bsd/dev/board/usbprobe.c	standard
++bsd/dev/board/usbnet.c	standard
++bsd/dev/board/usbnet_desc.c	standard
++bsd/dev/board/usbnet_dwc3.c	standard
 +bsd/dev/board/imu.c	standard
 +bsd/dev/board/torch.c	standard
 +bsd/dev/board/board.c	standard
@@ -144,7 +151,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
  
  bsd/libkern/crc32.c			standard
  bsd/libkern/random.c			standard
-@@ -155,6 +210,19 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
+@@ -155,6 +217,19 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
  bsd/miscfs/mockfs/mockfs_fsnode.c	optional mockfs
  bsd/miscfs/mockfs/mockfs_vfsops.c	optional mockfs
  bsd/miscfs/mockfs/mockfs_vnops.c	optional mockfs
@@ -164,7 +171,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
  
  bsd/miscfs/routefs/routefs_ops.c	optional routefs
  
-@@ -380,6 +448,7 @@ bsd/security/audit/audit_syscalls.c		standard
+@@ -380,6 +455,7 @@ bsd/security/audit/audit_syscalls.c		standard
  bsd/security/audit/audit_worker.c		optional config_audit
  
  bsd/pthread/pthread_shims.c		standard
@@ -172,7 +179,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
  bsd/pthread/pthread_priority.c		standard
  bsd/pthread/pthread_workqueue.c		standard
  
-@@ -403,6 +472,7 @@ bsd/kern/kern_debug.c			standard
+@@ -403,6 +479,7 @@ bsd/kern/kern_debug.c			standard
  bsd/kern/kern_symfile.c			standard
  bsd/kern/kern_descrip.c			standard
  bsd/kern/kern_guarded.c			standard
@@ -207,7 +214,7 @@ diff --git a/iokit/IOKit/IOCircularDataQueueImplementation.h b/iokit/IOKit/IOCir
 diff --git a/iokit/conf/files b/iokit/conf/files
 --- a/iokit/conf/files
 +++ b/iokit/conf/files
-@@ -80,6 +80,19 @@ iokit/Kernel/IOSubMemoryDescriptor.cpp			optional iokitcpp
+@@ -80,6 +80,21 @@ iokit/Kernel/IOSubMemoryDescriptor.cpp			optional iokitcpp
  iokit/Kernel/IOGuardPageMemoryDescriptor.cpp		optional iokitcpp
  
  iokit/Kernel/IOPlatformExpert.cpp			optional iokitcpp
@@ -218,6 +225,8 @@ diff --git a/iokit/conf/files b/iokit/conf/files
 +iokit/Kernel/BoardWLAN.cpp			optional iokitcpp
 +iokit/Kernel/BoardBattery.cpp			optional iokitcpp
 +iokit/Kernel/BoardHaptics.cpp			optional iokitcpp
++iokit/Kernel/AppleMobileFileIntegrity.cpp		optional iokitcpp
++iokit/Kernel/AppleEffaceableStorage.cpp		optional iokitcpp
 +iokit/Kernel/BoardBluetooth.cpp		optional iokitcpp
 +iokit/Kernel/BoardMedia.cpp			optional iokitcpp
 +iokit/Kernel/MiniFairPlay.cpp				optional iokitcpp
@@ -227,7 +236,7 @@ diff --git a/iokit/conf/files b/iokit/conf/files
  iokit/Kernel/IOPlatformIO.cpp				optional iokitcpp
  
  iokit/Kernel/IOCPU.cpp					optional iokitcpp
-@@ -111,8 +124,10 @@ iokit/Tests/TestServices/TestIODeviceMemoryRosetta.cpp optional iokitcpp
+@@ -111,8 +126,10 @@ iokit/Tests/TestServices/TestIODeviceMemoryRosetta.cpp optional iokitcpp
  iokit/Tests/TestServices/TestIOUserClient2022Entitlements.cpp optional iokitcpp
  iokit/Tests/TestServices/TestIOServiceUserNotification.cpp optional iokitcpp
  iokit/Tests/TestServices/TestIODataQueues.cpp optional iokitcpp

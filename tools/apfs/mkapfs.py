@@ -900,6 +900,20 @@ class Container:
         return free_total
 
 
+def write_manifest(vols, container, path):
+    """One line per regular file stored whole (not compressed): its byte offset in the image, its size, the
+    volume and its path in that volume. The bytes of each are contiguous at that offset (one extent, see place)."""
+    with open(path, 'w') as f:
+        for v in vols:
+            for node, _parent in v.items:
+                if not stat.S_ISREG(node.mode) or node.oid not in v.extents:
+                    continue
+                if v.data.get(node.oid, ('', ))[0] != 'file':
+                    continue
+                start, _n = v.extents[node.oid]
+                f.write('%d %d %s /%s\n' % (start * BS, node.size, v.name, node.path))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('-o', '--output', required=True)
@@ -907,6 +921,7 @@ def main():
     ap.add_argument('--plain', action='append', default=[], help='with -z: never compress what is under this directory')
     ap.add_argument('--time', type=int, default=1683900000, help='every timestamp, in seconds')
     ap.add_argument('--slack', type=int, default=256, help='free blocks to leave (at least)')
+    ap.add_argument('--manifest-out', help='write where each uncompressed file lies: offset size volume path')
     ap.add_argument('volumes', nargs='+', help='NAME=DIR[,manifest=FILE]')
     args = ap.parse_args()
     vols = []
@@ -922,6 +937,8 @@ def main():
         vols.append(Volume(i, name, root, args.compress, args.time * 1000000000, spool, args.plain))
     c = Container(vols, args.slack, os.path.basename(args.output))
     c.layout()
+    if args.manifest_out:
+        write_manifest(vols, c, args.manifest_out)
     # written beside it and put in its place when whole: a run that stops half way leaves the image of the
     # run before (or none), never one cut short under the name the loader is given
     partial = args.output + '.tmp'

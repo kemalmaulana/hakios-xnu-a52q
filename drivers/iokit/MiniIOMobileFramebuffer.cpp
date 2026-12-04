@@ -55,6 +55,7 @@ enum {
 	kFBMethodGetID                  = 7,
 	kFBMethodGetDisplaySize         = 8,
 	kFBMethodRequestPowerChange     = 12,
+	kFBMethodIsMainDisplay          = 18,
 	kFBMethodSwapSignal             = 20,
 	kFBMethodGetDigitalOutState     = 25,
 	kFBMethodGetDotPitch            = 28,
@@ -124,6 +125,21 @@ static TUNABLE(uint32_t, gFBHeight, "fbheight", kFBNotGiven);
 static TUNABLE(uint32_t, gFBScale, "fbscale", 0);
 /* Boot-arg fbtrace=N: log the first N calls of every selector (default 3). */
 static TUNABLE(uint32_t, gFBTrace, "fbtrace", 3);
+/*
+ * Boot-arg hk_disp=N: a bitmask of display experiments, read once in start(). 0 (default): nothing changes.
+ * 1: publish an AppleARMBacklight service under the framebuffer (CoreBrightness needs that class name).
+ * 2: selector 18 (IsMainDisplay) answers 1. 4: DisplayPipePlaneBaseAlignment = 64 and external = false.
+ */
+static uint32_t gHkDisp;
+/*
+ * Boot-arg fb_bscale=N: the number of the registry property "Brightness_Scale" of the display
+ * (spec 010, Experiment 9). backboardd's render path (QuartzCore, IOMFB kern_CopyProperty, a
+ * search of the entry itself) asks for it and retries about 23 times a second while it is
+ * missing, which starves the one active core. Type and unit, from Bergamota's patch 1029
+ * (xnu-12377): an int in 16.16 fixed point, 1.0 (65536) when the property is absent --
+ * what CoreAnimation assumes anyway. fb_bscale=0 leaves the property out (the old behaviour).
+ */
+static TUNABLE(uint32_t, gFBBrightnessScale, "fb_bscale", 65536);
 
 /*
  * A recording of the screen, for a machine one cannot look at while it runs (the phone is
@@ -161,8 +177,8 @@ static TUNABLE(uint32_t, gDiff, "fb_diff", 0);
  * little crooked, here and there and never in the same places twice. By default every pixel of the
  * panel is worked out from the four of the picture around where it falls (bilinear).
  */
-static TUNABLE(uint32_t, gFilter, "fb_filter", 1);
-static TUNABLE(uint32_t, gRefreshHz, "fb_hz", kFBRefreshHz);
+static uint32_t gFilter = 1;            /* boot-arg fb_filter; set by fbTuneForCpus() */
+static uint32_t gRefreshHz = kFBRefreshHz;  /* boot-arg fb_hz; set by fbTuneForCpus() */
 static TUNABLE(uint32_t, gOnTheBeat, "fb_beat", 0);
 /*
  * Boot-arg fb_double=1: the frame is scaled into a copy in ordinary memory first and copied to the
@@ -177,7 +193,7 @@ static TUNABLE(uint32_t, gDoubleBuffer, "fb_double", 0);
  * drawRows()). Three by default: a frame is in the panel's memory 3 ms after its turn instead of 9
  * to 10 (the phone, 15 October; fb_threads=1 is how it was).
  */
-static TUNABLE(uint32_t, gThreads, "fb_threads", 4);
+static uint32_t gThreads = 4;           /* boot-arg fb_threads; set by fbTuneForCpus() */
 /*
  * Boot-arg fb_yuv=1: a swap layer of two planes ('420f', '420v': a video's frames, the camera's preview) is drawn as
  * well, under the others, and the four-byte layers drawn after it in that swap are laid over it by their alpha
@@ -328,7 +344,7 @@ recStep(void)
 extern "C" bool hakios_display_scan_start(void);
 extern "C" bool hakios_display_scan(uint32_t * frame, uint32_t * line);
 extern "C" bool hakios_display_scan_video(void);
-static TUNABLE(uint32_t, gScan, "fb_scan", 1);
+static uint32_t gScan = 1;              /* boot-arg fb_scan; set by fbTuneForCpus() */
 /* fb_scan_lead=US: the first lead from a frame's start to its target, 1000 to 8000 microseconds (default 2000) */
 static TUNABLE(uint32_t, gScanLeadUs, "fb_scan_lead", 2000);
 
@@ -652,6 +668,18 @@ private:
 
 OSDefineMetaClassAndStructors(IOMobileFramebuffer, IOService);
 
+/*
+ * hk_disp bit 1: the backlight service CoreBrightness looks for (0249 header: it takes a backlight-control service as
+ * the built-in display only when IOObjectConformsTo(service, "AppleARMBacklight") holds, so the class name is exact).
+ * No hardware behind it: it only advertises the properties.
+ */
+class AppleARMBacklight : public IOService
+{
+	OSDeclareDefaultStructors(AppleARMBacklight);
+};
+
+OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
+
 static IOMobileFramebuffer * gLightFramebuffer;      /* (backend soft) whom a new light is shown by */
 
 static void
@@ -784,6 +812,9 @@ IOMobileFramebuffer::publishModes(void)
 	setProperty("DisplayWidth", fWidth, 32);
 	setProperty("DisplayHeight", fHeight, 32);
 	setProperty("PixelClock", pixelClock, 64);
+	if (gFBBrightnessScale != 0) {
+		setProperty("Brightness_Scale", gFBBrightnessScale, 32);
+	}
 	attributes->setObject("ProductAttributes", product);
 	setProperty("DisplayAttributes", attributes);
 	nanoseconds_to_absolutetime(NSEC_PER_SEC / hz, &frameTicks);
@@ -807,14 +838,75 @@ out:
 	OSSafeReleaseNULL(product);
 }
 
+extern uint32_t processor_avail_count;  /* osfmk/kern/processor.h: processors online now (same declaration as GenericARMPE.cpp) */
+
+extern "C" void loader_log_line(const char *line);      /* osfmk/arm64/loader_return.c: straight into the loader's log */
+
+/*
+ * With one processor online (the phone is booted with cpus=1) the panel copy is all that runs on it:
+ * at the defaults it took 41 ms a frame at 24 frames a second and every user thread starved. So then
+ * the defaults are the cheap ones: no filtering, one thread, no panel refresh model, 10 Hz.
+ *
+ * With two online (cpus=2) the same cheap settings are also the faster ones: measured on the a52q
+ * (spec 032), fb_filter=0 fb_threads=1 fb_scan=0 put a frame on the panel in 9.56 ms in the driver,
+ * against 20.7 ms with the multi-core defaults (filtering, four threads, the scan model) -- the extra
+ * threads only fight the presenter for the second core. So with two cores the cheap defaults hold too,
+ * at 30 Hz (what the phone was run with). With three or four online cores (cpus=4 on the a52q, spec 034)
+ * the cheap settings put a frame on the panel in 6.9 ms against 14.96 ms with the multi-core defaults,
+ * and scan sync does nothing on a phone without panel readout counters, so the cheap defaults hold up to
+ * four cores, at 60 Hz for three or four. Five or more cores keep the multi-core defaults (not measured,
+ * and other boards with seven cores were tuned with them). Explicit boot arguments still win over
+ * all of these. Called once, from start(), before the four are used.
+ */
+static void
+fbTuneForCpus(void)
+{
+	static bool done;
+	uint32_t cpus = 1;
+	char line[160];
+
+	if (done) {
+		return;
+	}
+	done = true;
+	cpus = processor_avail_count;
+	if (cpus <= 4) {
+		gFilter = 0;
+		gThreads = 1;
+		gScan = 0;
+		gRefreshHz = cpus <= 1 ? 10 : (cpus == 2 ? 30 : 60);
+	}
+	PE_parse_boot_argn("fb_filter", &gFilter, sizeof(gFilter));
+	PE_parse_boot_argn("fb_threads", &gThreads, sizeof(gThreads));
+	PE_parse_boot_argn("fb_scan", &gScan, sizeof(gScan));
+	PE_parse_boot_argn("fb_hz", &gRefreshHz, sizeof(gRefreshHz));
+	if (gThreads < 1 || gThreads > 8) {
+		gThreads = 1;                   /* as start() clamps fThreads */
+	}
+	if (gRefreshHz < 1 || gRefreshHz > 240) {
+		gRefreshHz = kFBRefreshHz;      /* as refreshHz() falls back */
+	}
+	/*
+	 * (printf() alone did not reach the loader's log: this runs while IOKit matches drivers, before the kernel's console
+	 * output is passed on to the loader live -- printf() then only fills the message buffer, which the loader gets only at
+	 * the run's end. loader_log_line() writes into the loader's log straight away, as psci_smp.c's lines do.)
+	 */
+	snprintf(line, sizeof(line), "MiniIOMobileFramebuffer: %u online cpu(s): fb_filter %u fb_threads %u fb_scan %u fb_hz %u\n",
+	    cpus, gFilter, gThreads, gScan, gRefreshHz);
+	loader_log_line(line);
+	printf("%s", line);
+}
+
 bool
 IOMobileFramebuffer::start(IOService * provider)
 {
 	thread_t thread;
 
+	fbTuneForCpus();
 	if (!IOService::start(provider)) {
 		return false;
 	}
+	PE_parse_boot_argn("hk_disp", &gHkDisp, sizeof(gHkDisp));
 	if (vinfo.v_baseaddr == 0 || vinfo.v_width == 0 || vinfo.v_height == 0 || vinfo.v_depth != 32) {
 		IOLog("MiniIOMobileFramebuffer: no usable boot framebuffer (%ux%u, depth %u)\n", vinfo.v_width, vinfo.v_height,
 		    vinfo.v_depth);
@@ -957,6 +1049,36 @@ IOMobileFramebuffer::start(IOService * provider)
 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
 	/* for who draws with the GPU (userland/src/eagl.c): a frame need not be waited for before it is handed over */
 	setProperty("HakiosWaitsForGPU", kOSBooleanTrue);
+	if (gHkDisp & 4) {
+		/* 0046:168-169 */
+		setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
+		setProperty("external", kOSBooleanFalse);
+		IOLog("MiniIOMobileFramebuffer: hk_disp: DisplayPipePlaneBaseAlignment 64 and external false set\n");
+	}
+	if (gHkDisp & 2) {
+		IOLog("MiniIOMobileFramebuffer: hk_disp: IsMainDisplay (selector 18) answers 1\n");
+	}
+	if (gHkDisp & 1) {
+		/* 0249: the child service under the framebuffer, IOService plane, published before the framebuffer itself */
+		AppleARMBacklight * bl = OSTypeAlloc(AppleARMBacklight);
+
+		if (bl != NULL && bl->init() && bl->attach(this)) {
+			OSDictionary * dp = OSDictionary::withCapacity(1), * br = OSDictionary::withCapacity(3);
+
+			bl->setProperty("backlight-control", kOSBooleanTrue);
+			if (dp != NULL && br != NULL) {
+				setNumber(br, "min", 0);
+				setNumber(br, "max", 4095);
+				setNumber(br, "value", 2048);
+				dp->setObject("brightness", br);
+				bl->setProperty("IODisplayParameters", dp);
+			}
+			OSSafeReleaseNULL(dp);
+			OSSafeReleaseNULL(br);
+			bl->registerService();
+			IOLog("MiniIOMobileFramebuffer: hk_disp: AppleARMBacklight published\n");
+		}
+	}
 	publishModes();
 	setName("disp0");
 	registerService();
@@ -3048,6 +3170,17 @@ IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArgumen
 	case kFBMethodSwapCancelAll:
 	case kFBMethodRequestPowerChange:
 	case kFBMethodChangeFrameInfo:
+		return kIOReturnSuccess;
+
+	case kFBMethodIsMainDisplay:                    /* out: 1 (hk_disp bit 2 only; otherwise not implemented, as before) */
+		if ((gHkDisp & 2) == 0) {
+			break;
+		}
+		if (args->scalarOutputCount < 1) {
+			return kIOReturnBadArgument;
+		}
+		out[0] = 1;
+		args->scalarOutputCount = 1;
 		return kIOReturnSuccess;
 
 	case kFBMethodNotifications:                    /* in: callback (0 = off), its argument, type, 0 */

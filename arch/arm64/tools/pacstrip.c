@@ -5,6 +5,9 @@
  *   pacstrip cache OUTDIR FILE...   copy every file of a dyld shared cache (main file + subcaches;
  *                                   .symbols/.atlas and other non-cache files are copied unchanged)
  *                                   into OUTDIR and rewrite the code sections of every image there
+ *   pacstrip image PATH OUT FILE...  read-only: write the Mach-O of the image installed at PATH (e.g.
+ *                                   /System/Library/PrivateFrameworks/AppleKeyStore.framework/AppleKeyStore)
+ *                                   out of a dyld shared cache (all its files) to OUT
  *   pacstrip macho IN OUT           copy a Mach-O (thin arm64e, or fat with an arm64e slice) and
  *                                   rewrite the code sections of its arm64e slice; the page hashes
  *                                   of its code signature, if it has one, are made again
@@ -476,6 +479,18 @@ rd64(const uint8_t *p)
 	return v;
 }
 
+static void
+wr32(uint8_t *p, uint32_t v)
+{
+	memcpy(p, &v, 4);
+}
+
+static void
+wr64(uint8_t *p, uint64_t v)
+{
+	memcpy(p, &v, 8);
+}
+
 /*
  * 1: section_64 flagged S_ATTR_PURE_INSTRUCTIONS or S_ATTR_SOME_INSTRUCTIONS; 2: a regular section
  * (type 0, no attributes) of an executable segment named like code ("__text*", "text*"): Metal's
@@ -648,6 +663,8 @@ resign(uint8_t *base, uint64_t size, uint64_t sigoff, uint64_t sigsize)
 	}
 }
 
+static const char *want_image, *want_out; /* image mode: the image to write, and where */
+
 static int
 do_cache(int census, const char *outdir, int nfiles, char **files)
 {
@@ -786,6 +803,124 @@ do_cache(int census, const char *outdir, int nfiles, char **files)
 			haddr[nhaddr] = dyldmh;
 			hpath[nhaddr++] = "dyld (dyldInCacheMH)";
 		}
+	}
+
+	/* image mode: the Mach-O of one image, from its header to the end of its last segment */
+	if (want_image) {
+		for (uint64_t k = 0; k < nhaddr; k++) {
+			const uint8_t *mh;
+			uint64_t end = 0;
+			uint32_t ncmds;
+			const uint8_t *lc;
+			uint8_t *buf;
+			uint64_t size;
+			FILE *f;
+
+			if (strcmp(hpath[k], want_image) != 0)
+				continue;
+			mh = resolve(haddr[k], 32, NULL);
+			if (!mh || rd32(mh) != 0xfeedfacf)
+				die("not a 64-bit Mach-O header", want_image);
+			ncmds = rd32(mh + 16);
+			/* the output: the image's __TEXT segment (its header, load commands and code), at file offset 0. Its
+			 * segments' other pieces are not copied: an image's data and link-edit segments lie apart from its code
+			 * in the cache, and the code is what a disassembly needs. */
+			lc = mh + 32;
+			for (uint32_t c = 0; c < ncmds; c++) {
+				uint32_t cmd = rd32(lc), csz = rd32(lc + 4);
+
+				if (cmd == 0x19 && csz >= 72 && memcmp(lc + 8, "__TEXT\0", 7) == 0) {
+					uint64_t vaddr = rd64(lc + 24), vsz = rd64(lc + 32), fsz = rd64(lc + 48);
+
+					if (vaddr - haddr[k] + vsz > end)
+						end = vaddr - haddr[k] + vsz;
+					if (fsz && vaddr - haddr[k] + fsz > end)
+						end = vaddr - haddr[k] + fsz;
+				}
+				lc += csz;
+			}
+			buf = calloc(1, end);
+			if (!buf)
+				die("memory", want_image);
+			lc = mh + 32;
+			for (uint32_t c = 0; c < ncmds; c++) {
+				uint32_t cmd = rd32(lc), csz = rd32(lc + 4);
+
+				if (cmd == 0x19 && csz >= 72 && memcmp(lc + 8, "__TEXT\0", 7) == 0) {
+					uint64_t vaddr = rd64(lc + 24), fsz = rd64(lc + 48);
+					const uint8_t *src;
+
+					if (fsz) {
+						src = resolve(vaddr, fsz, NULL);
+						if (!src)
+							die("a segment is not in the cache", want_image);
+						memcpy(buf + (vaddr - haddr[k]), src, fsz);
+					}
+				}
+				lc += csz;
+			}
+			/* the header: its segments' and sections' file offsets, now their positions in this file */
+			lc = buf + 32;
+			for (uint32_t c = 0; c < ncmds; c++) {
+				uint32_t cmd = rd32(lc), csz = rd32(lc + 4);
+
+				if (cmd == 0x19 && csz >= 72 && memcmp(lc + 8, "__TEXT\0", 7) == 0) {
+					uint32_t nsect = rd32(lc + 64), q;
+					uint64_t vaddr = rd64(lc + 24);
+					uint8_t *sp = lc + 72;
+
+					wr64(lc + 40, vaddr - haddr[k]);
+					for (q = 0; q < nsect && sp + 80 <= lc + csz; q++, sp += 80) {
+						uint64_t saddr = rd64(sp + 32), ssz = rd64(sp + 40);
+
+						if (ssz && (rd32(sp + 64) & 0xff) != 0x1 && (rd32(sp + 64) & 0xff) != 0xc)
+							wr32(sp + 48, (uint32_t)(saddr - haddr[k]));
+					}
+				}
+				lc += csz;
+			}
+			size = end;
+			f = fopen(want_out, "wb");
+			if (!f || fwrite(buf, 1, size, f) != size || fclose(f) != 0)
+				die("write", want_out);
+			/* the exports trie (LC_DYLD_EXPORTS_TRIE, 0x80000033): its bytes are in the cache's shared link-edit,
+			 * at the file offset the command names, so they are read through the mappings and written beside
+			 * the image as OUT.exports */
+			lc = mh + 32;
+			for (uint32_t c = 0; c < ncmds; c++) {
+				uint32_t cmd = rd32(lc), csz = rd32(lc + 4);
+
+				if (cmd == 0x80000033 && csz >= 16) {
+					uint32_t doff = rd32(lc + 8), dsz = rd32(lc + 12);
+					uint32_t mi;
+					uint8_t *eb = NULL;
+					char *ep;
+					FILE *ef;
+
+					for (mi = 0; mi < ncmaps; mi++)
+						if (doff >= cmaps[mi].off && (uint64_t)doff + dsz <= cmaps[mi].off + cmaps[mi].size) {
+							eb = cmaps[mi].base + doff; /* the cache file's offset of the trie */
+							break;
+						}
+					if (!eb)
+						die("the exports trie is not in the cache", want_image);
+					ep = malloc(strlen(want_out) + 9);
+					sprintf(ep, "%s.exports", want_out);
+					ef = fopen(ep, "wb");
+					if (!ef || fwrite(eb, 1, dsz, ef) != dsz || fclose(ef) != 0)
+						die("write", ep);
+					fprintf(stderr, "exports trie: %u bytes -> %s\n", dsz, ep);
+					free(ep);
+				}
+				lc += csz;
+			}
+			fprintf(stderr, "%s: %llu bytes from %#llx -> %s\n", want_image, (unsigned long long)size,
+			    (unsigned long long)haddr[k], want_out);
+			free(buf);
+			return 0;
+		}
+		fprintf(stderr, "%s: no such image in the cache\n", want_image);
+		return 1;
 	}
 
 	/* dedupe header addresses (keep the first path seen) */
@@ -1103,6 +1238,11 @@ main(int argc, char **argv)
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	if (argc >= 4 && strcmp(argv[1], "cache") == 0)
 		return do_cache(0, argv[2], argc - 3, argv + 3);
+	if (argc >= 5 && strcmp(argv[1], "image") == 0) {
+		want_image = argv[2];
+		want_out = argv[3];
+		return do_cache(1, NULL, argc - 4, argv + 4);
+	}
 	if (argc == 4 && strcmp(argv[1], "macho") == 0)
 		return do_macho(0, argv[2], argv[3]);
 	if (argc >= 3 && strcmp(argv[1], "census") == 0) {

@@ -171,6 +171,45 @@ fb_reply(const char *code, const char *text)
 	usb_tx(usb_tx_buf, n);
 }
 
+/*
+ * Stop UEFI's USB driver and start it again (spec 037): the host sees the phone enumerate again. The wait
+ * between the two lets the controller settle; the watchdog is petted through it.
+ */
+static int
+usb_cycle(void)
+{
+	if (USB == NULL) {
+		print("usb: cycle: no USB protocol\n");
+		return 0;
+	}
+	usb_connected = 0;
+	usb_rx_queued = 0;
+	efi_status s = USB->stop();
+	for (int i = 0; i < 5; i++) {   /* 5 x 100 ms = 500 ms, the watchdog petted in between */
+		wdt_pet();
+		BS->stall(100000);
+	}
+	int ok = usb_start();
+	print("usb: cycle: stop %x, start %s\n", (unsigned)s, ok ? "ok" : "failed");
+	return ok;
+}
+
+/*
+ * Set while this loader has let go of the controller for the kernel (usb_poll_command, spec 038): the
+ * kernel's USB code then owns the registers, and UEFI's driver is brought back with usb_cycle().
+ */
+static int usb_given;
+
+static void
+usb_take_back(void)
+{
+	if (usb_given && USB != NULL) {
+		usb_cycle();
+	}
+	usb_given = 0;
+	print("usb: taken back\n");
+}
+
 static void
 fb_reply_data(uint64_t len)
 {

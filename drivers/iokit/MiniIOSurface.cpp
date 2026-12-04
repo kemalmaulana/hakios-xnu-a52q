@@ -131,6 +131,9 @@ static uint32_t         gSurfacesMade, gSurfacesFreed;
 static uint64_t         gSurfaceLogged[2];                      /* selectors already complained about */
 /* Boot-arg surftrace=N: log the first N surfaces created (default 24). */
 static TUNABLE(uint32_t, gSurfaceTrace, "surftrace", 24);
+/* Boot-arg surf_fail=N: log the first N failed external method calls (default 80). */
+static TUNABLE(uint32_t, gSurfaceFail, "surf_fail", 80);
+static uint32_t         gSurfaceFailed;
 static uint32_t         gSurfaceTraced;                         /* (a tunable is read-only after boot) */
 /*
  * Boot-arg surftrace_of=NAME: only the surfaces made by programs whose name begins with NAME count for
@@ -2308,6 +2311,14 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		return kIOReturnNotOpen;
 	}
 	ret = method(selector, args);
+	if (ret != kIOReturnSuccess && gSurfaceFailed < gSurfaceFail) {
+		char procname[32] = "?";
+		gSurfaceFailed++;
+		proc_selfname(procname, sizeof(procname));
+		IOLog("MiniIOSurface: FAIL %s[%d] selector %u -> 0x%x (scalars %u in, %u out; structure %u in, %u out)\n", procname,
+		    proc_selfpid(), selector, (unsigned) ret, args->scalarInputCount, args->scalarOutputCount, (unsigned) args->structureInputSize,
+		    (unsigned) args->structureOutputSize);
+	}
 	if (ret == kIOReturnSuccess && args->asyncWakePort != MACH_PORT_NULL && selector != kSurfaceMethodEventAddListener) {
 		releaseAsyncReference64(args->asyncReference);
 	}

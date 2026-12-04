@@ -236,3 +236,106 @@ hakios_membench(void)
 		}
 	}
 }
+
+/*
+ * Boot-arg cpu_clock=1 (spec 032): what each online core is, and about how fast its clock runs -- read and timed only,
+ * nothing of the clocks is touched (no cpufreq). For a core: its MIDR_EL1 (who made it, which part), the generic
+ * timer's frequency (CNTFRQ_EL0), and a loop of ten dependent adds per turn timed by that timer (osfmk/arm64/psci_smp.c,
+ * hakios_clock_loop: preemption off, interrupts on), three times; the estimate assumes one add a cycle -- an ALU
+ * add's latency on both the Cortex-A55 and the Cortex-A76 class -- and takes the fastest run. Runs in a thread of its
+ * own, 20 s after it is started, so that the boot's own work is done; each other online core is reached by binding the
+ * thread to it.
+ */
+extern bool hakios_bind_cpu(int cpu);
+extern uint64_t hakios_clock_loop(uint64_t loops);
+
+#define CLOCK_LOOPS             20000000ull     /* x 10 adds: 200 million, about 100 ms at 2 GHz */
+#define CLOCK_RUNS              3
+
+static const char *
+midr_part(uint32_t midr)
+{
+	uint32_t implementer = midr >> 24, part = (midr >> 4) & 0xfff;
+
+	if (implementer == 0x41) {
+		return part == 0xd05 ? "Arm Cortex-A55" : part == 0xd0b ? "Arm Cortex-A76" : part == 0xd0d ? "Arm Cortex-A77" :
+		       part == 0xd41 ? "Arm Cortex-A78" : "an Arm core";
+	}
+	if (implementer == 0x51) {
+		/* (Linux arch/arm64/include/asm/cputype.h: QCOM_CPU_PART_KRYO_4XX_GOLD 0x804, _SILVER 0x805) */
+		return part == 0x804 ? "Qualcomm Kryo 4XX Gold (Cortex-A76 based)" :
+		       part == 0x805 ? "Qualcomm Kryo 4XX Silver (Cortex-A55 based)" :
+		       part == 0x802 ? "Qualcomm Kryo 3XX Gold" : part == 0x803 ? "Qualcomm Kryo 3XX Silver" : "a Qualcomm core";
+	}
+	return "a core not known";
+}
+
+static void
+clock_one(const char *how)
+{
+	uint64_t mpidr = __builtin_arm_rsr64("MPIDR_EL1"), cntfrq = __builtin_arm_rsr64("CNTFRQ_EL0");
+	uint32_t midr = (uint32_t)__builtin_arm_rsr64("MIDR_EL1");
+	uint64_t ns[CLOCK_RUNS], t;
+
+	for (int i = 0; i < CLOCK_RUNS; i++) {
+		ns[i] = hakios_clock_loop(CLOCK_LOOPS);
+	}
+	/* sorted, three of them: min and median */
+	for (int i = 0; i < CLOCK_RUNS; i++) {
+		for (int j = i + 1; j < CLOCK_RUNS; j++) {
+			if (ns[j] < ns[i]) {
+				t = ns[i];
+				ns[i] = ns[j];
+				ns[j] = t;
+			}
+		}
+	}
+	tell("cpu_clock: core %llu (%s) MIDR %#x: %s, implementer %#x part %#x variant %u revision %u; CNTFRQ %llu Hz\n",
+	    (mpidr >> 8) & 0xff, how, midr, midr_part(midr), midr >> 24, (midr >> 4) & 0xfff, (midr >> 20) & 0xf, midr & 0xf,
+	    cntfrq);
+	if (ns[0] == 0) {
+		tell("cpu_clock: core %llu: the loop did not run as written: no estimate\n", (mpidr >> 8) & 0xff);
+		return;
+	}
+	tell("cpu_clock: core %llu MIDR %#x, about %llu MHz (loop took %llu us for %llu iterations, assuming 1 add/cycle; "
+	    "median of %d runs %llu MHz)\n", (mpidr >> 8) & 0xff, midr, CLOCK_LOOPS * 10 * 1000 / ns[0], ns[0] / 1000,
+	    CLOCK_LOOPS * 10, CLOCK_RUNS, CLOCK_LOOPS * 10 * 1000 / ns[CLOCK_RUNS / 2]);
+}
+
+static void
+clock_thread(void *arg __unused, wait_result_t wr __unused)
+{
+	const ml_topology_info_t *topology = ml_get_topology_info();
+	uint32_t here = (uint32_t)(__builtin_arm_rsr64("MPIDR_EL1") >> 8) & 0xff;
+
+	delay_for_interval(20000, NSEC_PER_MSEC);
+	tell("cpu_clock: %u core(s) in the topology; measuring each online one (reads and a timed loop only)\n",
+	    topology->num_cpus);
+	for (unsigned i = 0; i < topology->num_cpus; i++) {
+		int cpu = (int)topology->cpus[i].cpu_id;
+
+		if (!hakios_bind_cpu(cpu)) {
+			tell("cpu_clock: cpu %d (MPIDR %#x) is not up: not measured\n", cpu, topology->cpus[i].phys_id);
+			continue;
+		}
+		clock_one(((topology->cpus[i].phys_id >> 8) & 0xff) == here ? "the one this thread started on" : "bound to it");
+	}
+	(void)hakios_bind_cpu(-1);
+	tell("cpu_clock: done (nothing written)\n");
+}
+
+void
+hakios_cpu_clock_start(void)
+{
+	uint32_t on = 0;
+	thread_t thread;
+
+	/* cpu_clock=1: 20 s after the drivers start, each online core's MIDR, the timer's frequency and an estimate of its clock by a timed loop of dependent adds, to the loader's log; nothing written (spec 032) */
+	if (!PE_parse_boot_argn("cpu_clock", &on, sizeof(on)) || on != 1) {
+		return;
+	}
+	if (kernel_thread_start(clock_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_deallocate(thread);
+	}
+}
+

@@ -43,6 +43,7 @@ find_log_partition(void)
  * fetches over USB (fastboot get_staged).
  */
 static char out_buf[2 * 1024 * 1024];
+#define LOG_WRITE_MIN (64u * 1024)      /* the logdump write is at least this long, see write_logs */
 /* the storage's reads for the kernel land here (block_poll); also where the log is read back */
 #define BLOCK_BUFFER_SIZE  (4u << 20)
 static uint8_t block_buffer[BLOCK_BUFFER_SIZE] __attribute__((aligned(0x2000)));
@@ -144,6 +145,13 @@ write_logs(const char *klog, uint64_t klog_len)
 		}
 		compose_logs(klog, klog_len);
 		return;
+	}
+	/*
+	 * Write a fixed minimum, not only the blocks this log fills: blocks past the log would keep an older run's
+	 * text and read back as this run's. out_buf is zero past the log, so the rest of each written block is clean.
+	 */
+	if (len < LOG_WRITE_MIN && LOG_WRITE_MIN <= sizeof(out_buf) && LOG_WRITE_MIN <= (bio->media->last_block + 1) * bs) {
+		len = LOG_WRITE_MIN;
 	}
 	ws = bio->write_blocks(bio, bio->media->media_id, 0, len, out_buf);
 

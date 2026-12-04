@@ -65,6 +65,9 @@ wdt_arm(void)
 	if (PLAT == &platform_qemu_virt) {
 		return; /* SMC is not routed anywhere useful on QEMU virt */
 	}
+	if (!PLAT->haven_wdt) {
+		return; /* no Haven on this phone: its SMC calls are not implemented and reset it */
+	}
 	uint64_t st = smc_call(VIRT_WDT_STATUS, 0, 0, &ctl, &since);
 	uint64_t r_time = smc_call(VIRT_WDT_SET_TIME, WDT_BITE_MS, WDT_BITE_MS, NULL, NULL);
 	uint64_t r_ctl = smc_call(VIRT_WDT_CONTROL, 3, 0, NULL, NULL);

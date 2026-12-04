@@ -25,7 +25,11 @@
 #include <sys/kpi_mbuf.h>
 
 #define HAKIOS_NET_FRAME_MAX   1514
-#define HAKIOS_NET_UNITS       2       /* en0: the radio (or virtio); en1: the modem's packets (hakios_cell.c) */
+/*
+ * en0: the radio (or virtio); en1: the modem's packets (hakios_cell.c);
+ * en2: the USB CDC-ECM link of usbnet.c (spec 042), the cable the Mac sees as an Ethernet adapter.
+ */
+#define HAKIOS_NET_UNITS       3
 
 struct hakios_net_link {
 	const char *    name;           /* for the log */
@@ -57,6 +61,11 @@ void hakios_net_input_unit(unsigned unit, const uint8_t *frame, size_t length);
 /* Frames can pass now / can no longer pass (on en0 / on en<unit>). */
 void hakios_net_link_state(bool up);
 void hakios_net_link_state_unit(unsigned unit, bool up);
+/*
+ * Give en<unit> an IPv4 address and mask (host order), with the route that comes with it, and bring
+ * the interface up. Returns 0, or the errno of the step that failed. Needs hakios_net_attach() first.
+ */
+int hakios_net_set_ipv4_unit(unsigned unit, uint32_t addr, uint32_t mask);
 
 void hakios_net_init(void);            /* the links there are: each looks for its hardware (or its boot-arg) */
 /* an Apple80211 request (SIOCGA80211, SIOCSA80211) for the interface of a radio: board/apple80211.c */

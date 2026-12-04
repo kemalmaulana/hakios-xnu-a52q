@@ -41,6 +41,7 @@
 #if defined(GENERIC_GIC_V3_IRQ)
 extern void gic_v3_irq_quiesce(void);
 extern void gic_v3_irq_cpu_shutdown(void);
+extern void ml_timer_mask(void);       /* osfmk/arm64/machine_routines.c */
 #endif
 
 void loader_log_putc(char c);
@@ -407,6 +408,9 @@ struct loader_live {
 	 * two change, so that the loader never takes one frame's address with another's geometry */
 	volatile uint64_t screen_seq;
 	volatile uint64_t screen_geometry;
+	uint64_t magic5;                /* "XNULIVE5": what follows is there */
+	volatile uint64_t usb_claim;    /* ours to write: 1 = the kernel wants the USB controller, 0 = it gives it back */
+	volatile uint64_t usb_ack;      /* the loader's to write: 1 = it has let go of the controller, 0 = it holds it */
 };
 
 /*
@@ -424,6 +428,7 @@ struct loader_live loader_live = {
 	.magic2 = 0x324556494c554e58ULL, .sound = loader_sound,
 	.magic3 = 0x334556494c554e58ULL,
 	.magic4 = 0x344556494c554e58ULL,
+	.magic5 = 0x354556494c554e58ULL,
 };
 
 void loader_screen_shown(uint64_t phys);
@@ -483,7 +488,7 @@ loader_jump(uint64_t reason, uint64_t code)
 	 * nothing pending: after a panic the "stop" signal and the timer are.
 	 */
 	if (PE_parse_boot_argn("bootcpu", &own_core, sizeof(own_core))) {
-		__builtin_arm_wsr64("CNTV_CTL_EL0", CNTV_CTL_EL0_IMASKED);
+		ml_timer_mask();
 		gic_v3_irq_cpu_shutdown();
 	}
 #endif
@@ -672,6 +677,61 @@ loader_checkpoint(uint64_t n)
 	if (loader_stub_slot[2] == n) {
 		loader_jump(2, n);
 	}
+}
+
+/* (the clock in milliseconds since boot: the waits below measure what they took with it, not by counting their polls) */
+static uint64_t
+loader_usb_now_ms(void)
+{
+	uint64_t uptime, ns;
+
+	clock_get_uptime(&uptime);
+	absolutetime_to_nanoseconds(uptime, &ns);
+	return ns / NSEC_PER_MSEC;
+}
+
+/*
+ * USB stage 3a (spec 038): ask the loader to let go of the USB controller and wait for its acknowledgement.
+ * The loader runs on another core and owns the controller through UEFI's driver; nothing of the controller is
+ * touched here. Returns the milliseconds it took, or -1 if the loader did not acknowledge within timeout_ms (the
+ * claim is then withdrawn, so the loader does not hand the controller over late).
+ */
+int
+loader_usb_claim(unsigned timeout_ms)
+{
+	uint64_t began = loader_usb_now_ms();
+
+	loader_live.usb_claim = 1;
+	__asm__ volatile ("dsb sy" ::: "memory");
+	while (loader_live.usb_ack != 1) {
+		if (loader_usb_now_ms() - began >= timeout_ms) {
+			loader_live.usb_claim = 0;
+			__asm__ volatile ("dsb sy" ::: "memory");
+			return -1;
+		}
+		delay_for_interval(1, NSEC_PER_MSEC);
+	}
+	return (int)(loader_usb_now_ms() - began);
+}
+
+/*
+ * USB stage 3a (spec 038): give the USB controller back to the loader and wait until it has taken it again
+ * (usb_ack back to 0). Returns the milliseconds it took, or -1 if the loader did not acknowledge within timeout_ms.
+ */
+int
+loader_usb_release(unsigned timeout_ms)
+{
+	uint64_t began = loader_usb_now_ms();
+
+	loader_live.usb_claim = 0;
+	__asm__ volatile ("dsb sy" ::: "memory");
+	while (loader_live.usb_ack != 0) {
+		if (loader_usb_now_ms() - began >= timeout_ms) {
+			return -1;
+		}
+		delay_for_interval(1, NSEC_PER_MSEC);
+	}
+	return (int)(loader_usb_now_ms() - began);
 }
 
 /*

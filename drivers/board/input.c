@@ -203,6 +203,18 @@ hakios_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y)
 
 /* the program reading the queue (its process ID), 0: none yet; with touch_lock held */
 static int touch_reader;
+/* the node is open for reading, by anyone (root too, whom touch_reader does not count); until its last close */
+static volatile bool touch_reading;
+
+/*
+ * Whether somebody reads the queue now: a driver whose records only mean something to a reader there and
+ * then (board/buttons.c: a key pressed before backboardd is up is not to be replayed into it later) asks.
+ */
+bool
+hakios_touch_reading(void)
+{
+	return touch_reading;
+}
 
 static bool
 touch_root(void)
@@ -217,6 +229,9 @@ touch_open(__unused dev_t dev, int flags, __unused int devtype, __unused struct 
 
 	if ((flags & FWRITE) != 0 && !touch_root()) {
 		return EPERM;
+	}
+	if ((flags & FREAD) != 0) {
+		touch_reading = true;
 	}
 	if ((flags & FREAD) == 0 || touch_root()) {
 		return 0;
@@ -247,6 +262,7 @@ touch_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unus
 {
 	lck_mtx_lock(&touch_lock);
 	touch_reader = 0;
+	touch_reading = false;
 	lck_mtx_unlock(&touch_lock);
 	return 0;
 }

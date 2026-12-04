@@ -78,6 +78,10 @@
  *   adreno_watch=S     after the last step, say once a second for S seconds (default 20) that
  *                      the machine is still alive, and what was written last
  *   adreno_return=1    when all is over, go back to the loader instead of starting the system
+ *   adreno_zap=1       a legacy-GMU board (A618): load the zap shader in step 19: TrustZone takes the board's zap-memory
+ *                      region (spec 045 G8h; never without being asked). Default 0
+ *   adreno_gx=1        a legacy-GMU board (A618): once the GMU's firmware runs, ask it to power the 3D core (the
+ *                      "boot" request: the first time the core can get power; spec 045 G8d). Default 0
  *   display_probe=1    before any step: read what the firmware left the display controller
  *                      doing (display_probe() below; two clocks are turned on, nothing else written)
  * The system does not go on starting until all of this is over, so that the end of the log is
@@ -116,8 +120,15 @@
 #include "time.h"
 
 static const struct adreno_board_profile *gpu_profile;
+/* the firmware files: the profile's names (gpu { } sqe-file, gmu-file, zap-mdt), the A660 family's when there is none */
+#define FW_SQE                  (gpu_profile ? gpu_profile->sqe_file : "a660_sqe.fw")
+#define FW_GMU                  (gpu_profile ? gpu_profile->gmu_file : "a660_gmu.bin")
+#define FW_ZAP_MDT              (gpu_profile ? gpu_profile->zap_mdt : "a660_zap.mdt")
 
 static uint32_t last_step, skip_steps, pause_ms = 2200, fine, watch_seconds = 20;
+static uint32_t adreno_zap;             /* boot-arg adreno_zap=1: step 19 loads the zap shader on a legacy GMU (spec 045 G8h) */
+static uint32_t adreno_gx;              /* boot-arg adreno_gx=1: the boot request to the legacy GMU (spec 045 G8d) */
+#define ADRENO_GEN1_LAST_STEP 20 /* raised by each stage of spec 034 section 3: G2 (step 3, reads) 2 to 3; G3a (step 4, CX switch) 3 to 4; G3b (step 5, clocks) 4 to 5; G4 (steps 6-9, reads of the GMU, RSCC and SMMU) 5 to 9; G5 (step 10, two words of the GMU's data memory) 9 to 10; G6a (step 11, TrustZone is asked which calls exist) 10 to 11; G6 (step 12, the zap shader's signature to TrustZone) 11 to 12; G7a (steps 13-14: the legacy GMU's raw firmware into its code and data memory, no GMU memory or SMMU yet; spec 044) 12 to 14; G7b (step 15 on a legacy GMU: only the RSCC program is written, the processor stays in reset; spec 044) 14 to 15; G7e (step 16 on a legacy GMU: every start register written, the HFI v1 table in memory, the processor still in reset; spec 044) 15 to 16; G7f (the release) at the same cap; G7g (step 17 on a legacy GMU: the first HFI messages, INIT and FW_VERSION) 16 to 17; G8a (step 17 on a legacy GMU: also PERF_TABLE v1, BW_TABLE and TEST, and reads of the mailbox; spec 045) at the same cap; G8b (step 18 on a legacy GMU: the first reads of GBIF and its halt handshake, 3D core off) 17 to 18; G8c, G8d, G8f at the same cap; G8g (step 20 on a legacy GMU: the A618's registers, the microcode start and CP_ME_INIT; step 19 is refused here) 18 to 20; G8h (step 19 on a legacy GMU: the zap shader, only with adreno_zap=1) at the same cap */
 static uint32_t step;                   /* the one being performed */
 static uint32_t speed_bin;              /* which of the GPUs of this kind the fuses say this is (step 2) */
 static uint32_t newest_step;            /* the highest one asked for: the one that has not been seen to work */
@@ -265,8 +276,8 @@ get(struct block *b, const char *name, uint32_t offset)
 	uint32_t value;
 
 	need(b);
-	watch(b->name, b->phys + offset);
 	if (quiet) {
+		watch(b->name, b->phys + offset);
 		value = rd(b->base + offset);
 		watch(NULL, 0);
 		return value;
@@ -275,6 +286,7 @@ get(struct block *b, const char *name, uint32_t offset)
 		printf("adreno: %u: about to read %s %s at %#x\n", step, b->name, name, b->phys + offset);
 		hold(true);
 	}
+	watch(b->name, b->phys + offset);
 	value = rd(b->base + offset);
 	watch(NULL, 0);
 	printf("adreno: %u: %s %s (%#x) = %#x\n", step, b->name, name, b->phys + offset, value);
@@ -296,6 +308,18 @@ put(struct block *b, const char *name, uint32_t offset, uint32_t value)
 	watch(NULL, 0);
 }
 
+/* A read watched like get(), for the polls and checks that read a register without a step's own access. */
+static uint32_t
+rdw(struct block *b, uint32_t offset)
+{
+	uint32_t value;
+
+	watch(b->name, b->phys + offset);
+	value = rd(b->base + offset);
+	watch(NULL, 0);
+	return value;
+}
+
 /* Set bits of a register unless they are set. Returns what the register holds afterwards. */
 static uint32_t
 set(struct block *b, const char *name, uint32_t offset, uint32_t bits)
@@ -314,12 +338,12 @@ static bool
 wait_for(struct block *b, uint32_t offset, uint32_t mask, uint32_t value, uint32_t ms)
 {
 	for (uint32_t i = 0; i < ms * 10; i++) {
-		if ((rd(b->base + offset) & mask) == value) {
+		if ((rdw(b, offset) & mask) == value) {
 			return true;
 		}
 		sleep_us(100);
 	}
-	return (rd(b->base + offset) & mask) == value;
+	return (rdw(b, offset) & mask) == value;
 }
 
 /* ---- step 1: the clocks from outside, and RPMh's names ------------------------------------------------ */
@@ -338,7 +362,7 @@ static struct block gcc = { "gcc", 0, 0x80000 };                        /* soc: 
 #define GCC_GPU_CFG_AHB_CBCR    0x71004
 #define GCC_GPU_MEMNOC_GFX_CBCR 0x7100c
 #define GCC_GPU_SNOC_DVM_GFX_CBCR 0x71018
-#define GCC_DDRSS_GPU_AXI_CBCR  0x71154
+#define GCC_DDRSS_GPU_AXI_CBCR  (gpu_profile != NULL && gpu_profile->legacy_gmu ? 0x4452c : 0x71154) /* gcc-sc7180.c : gcc-sc7280.c */
 #define CBCR_ENABLE             (1u << 0)       /* a clock's control register: on */
 #define CBCR_OFF                (1u << 31)      /* ... and whether it is in fact off */
 
@@ -362,6 +386,38 @@ rpmh_resource(const char *name, uint16_t *levels, unsigned *level_count)
 		cmd_db = (const struct cmd_db_header *)ml_io_map_wcomb(CMD_DB_PHYS, CMD_DB_SIZE);       /* memory, not registers */
 	}
 	return hakios_cmd_db_levels(cmd_db, CMD_DB_SIZE, name, levels, 16, level_count);
+}
+
+/* What RPMh has at an address (the other way round from rpmh_resource): the GMU's power-down and wake commands are given by address. */
+static void
+show_rpmh_address(uint32_t address)
+{
+	uint16_t levels[16];
+	unsigned count = 0, shown = 0;
+
+	if (cmd_db == NULL) {
+		rpmh_resource("cx.lvl", levels, &count);        /* (maps the database) */
+	}
+	for (unsigned slave = 0; slave < CMD_DB_SLAVES; slave++) {
+		for (unsigned i = 0;; i++) {
+			const struct cmd_db_entry *entry = hakios_cmd_db_entry(cmd_db, CMD_DB_SIZE, slave, i);
+			char name[9];
+
+			if (entry == NULL) {
+				break;
+			}
+			if (entry->address != address) {
+				continue;
+			}
+			memcpy(name, entry->id, 8);
+			name[8] = 0;
+			printf("adreno: %u: RPMh address %#x is \"%s\" (kind %u)\n", step, address, name, cmd_db->slave[slave].id);
+			shown++;
+		}
+	}
+	if (shown == 0) {
+		printf("adreno: %u: RPMh has nothing at %#x\n", step, address);
+	}
 }
 
 static void
@@ -424,7 +480,9 @@ get8(struct block *b, const char *name, uint32_t offset)
 		printf("adreno: %u: about to read %s %s at %#x (a byte)\n", step, b->name, name, b->phys + offset);
 		hold(true);
 	}
+	watch(b->name, b->phys + offset);
 	value = rd8(b->base + offset);
+	watch(NULL, 0);
 	printf("adreno: %u: %s %s (%#x) = %#x\n", step, b->name, name, b->phys + offset, value);
 	return value;
 }
@@ -439,7 +497,10 @@ step_fuses(void)
 	bin |= get8(&qfprom, "speed bin, high", QFPROM_CORRECTED + QFPROM_GPU_SPEED_BIN + 1) << 8;
 	bin = bin >> 5 & 0xff;
 	speed_bin = bin;
-	gaming = get8(&qfprom, "gaming bin", QFPROM_CORRECTED + QFPROM_GPU_GAMING_BIN) >> 5 & 1;
+	gaming = 0;
+	if (gpu_profile == NULL || gpu_profile->gaming_fuse != 0) {
+		gaming = get8(&qfprom, "gaming bin", QFPROM_CORRECTED + QFPROM_GPU_GAMING_BIN) >> 5 & 1;
+	}
 	/* dt: qcom,gpu-models: some speed bins are sold under another name (gpu { } alt-model, alt-bins: on the first phone 0xac and 0xbe as the 643) */
 	printf("adreno: %u: speed bin %u: %s; gaming bin %u\n", step, bin,
 	    gpu_profile == NULL ? "unknown" :
@@ -478,7 +539,7 @@ static struct block gpucc = { "gpucc", 0, 0x9000 };                     /* soc: 
 #define GPUCC_HUB_RCGR          0x117c          /* gpu_cc_hub_clk_src */
 #define GPUCC_HUB_CX_INT_CBCR   0x1204          /* gpu_cc_hub_cx_int_clk */
 #define GPUCC_CX_HW_CTRL        0x1540          /* dt: gpu_cx_hw_ctrl: bit 31 is where the vendor's driver sees CX come on */
-#define GPUCC_GX_DOMAIN_MISC    0x158c          /* dt: gpu_gx_domain_addr */
+#define GPUCC_GX_DOMAIN_MISC    (gpu_profile != NULL && gpu_profile->legacy_gmu ? 0x1508 : 0x158c)  /* gpucc-sc7180.c : -sc7280.c (spec 043) */
 #define GPUCC_SMMU_VOTE_CBCR    0x5000          /* gpu_cc_hlos1_vote_gpu_smmu_clk: our vote for the SMMU's clock */
 
 #define GDSC_SW_COLLAPSE        (1u << 0)       /* a power switch's control register (gdsc.c): off, by software */
@@ -508,17 +569,22 @@ step_gpucc(void)
 	get(&gpucc, "pll1 multiplier", GPUCC_PLL1_MODE + 4);
 	get(&gpucc, "gmu_clk_src command", GPUCC_GMU_RCGR);
 	get(&gpucc, "gmu_clk_src source", GPUCC_GMU_RCGR + 4);
-	get(&gpucc, "hub_clk_src command", GPUCC_HUB_RCGR);
-	get(&gpucc, "hub_clk_src source", GPUCC_HUB_RCGR + 4);
+	/* (the hub, cb and SMMU-vote clocks are the A660 family's: the legacy GMU's GPU has none, spec 043 section 4) */
+	if (!gpu_profile->legacy_gmu) {
+		get(&gpucc, "hub_clk_src command", GPUCC_HUB_RCGR);
+		get(&gpucc, "hub_clk_src source", GPUCC_HUB_RCGR + 4);
+	}
 	get(&gpucc, "cxo_aon", GPUCC_CXO_AON_CBCR);
 	get(&gpucc, "gx_gmu", GPUCC_GX_GMU_CBCR);
 	get(&gpucc, "ahb", GPUCC_AHB_CBCR);
 	get(&gpucc, "cx_gmu", GPUCC_CX_GMU_CBCR);
 	get(&gpucc, "cxo", GPUCC_CXO_CBCR);
-	get(&gpucc, "cb", GPUCC_CB_CBCR);
-	get(&gpucc, "hub_aon", GPUCC_HUB_AON_CBCR);
-	get(&gpucc, "hub_cx_int", GPUCC_HUB_CX_INT_CBCR);
-	get(&gpucc, "smmu vote", GPUCC_SMMU_VOTE_CBCR);
+	if (!gpu_profile->legacy_gmu) {
+		get(&gpucc, "cb", GPUCC_CB_CBCR);
+		get(&gpucc, "hub_aon", GPUCC_HUB_AON_CBCR);
+		get(&gpucc, "hub_cx_int", GPUCC_HUB_CX_INT_CBCR);
+		get(&gpucc, "smmu vote", GPUCC_SMMU_VOTE_CBCR);
+	}
 	return true;
 }
 
@@ -530,7 +596,7 @@ gpucc_answers(void)
 {
 	need(&gcc);
 	need(&gpucc);
-	if (rd(gcc.base + GCC_GPU_CFG_AHB_CBCR) & CBCR_OFF) {
+	if (rdw(&gcc, GCC_GPU_CFG_AHB_CBCR) & CBCR_OFF) {
 		printf("adreno: %u: the GPU clock controller's registers have no clock (gcc gpu_cfg_ahb %#x): step 3\n", step,
 		    rd(gcc.base + GCC_GPU_CFG_AHB_CBCR));
 		return false;
@@ -541,7 +607,7 @@ gpucc_answers(void)
 static bool
 cx_is_on(void)
 {
-	return (rd(gpucc.base + GPUCC_CX_GDSCR) | rd(gpucc.base + GPUCC_CX_HW_CTRL)) & GDSC_POWER_ON;
+	return (rdw(&gpucc, GPUCC_CX_GDSCR) | rdw(&gpucc, GPUCC_CX_HW_CTRL)) & GDSC_POWER_ON;
 }
 
 static void stale_stop(void);
@@ -672,6 +738,10 @@ step_clocks(void)
 		return false;
 	}
 	announce("in the global clock controller: ask for the 300 MHz tap for the GPU; the GPU's bus and memory clocks on");
+	if (gpu_profile->legacy_gmu) {
+		/* mainline sets bits 0-1 of gcc 0x71028 (the GPLL0 active input off); what the firmware left is not known: only read (spec 043) */
+		get(&gcc, "gpu_gpll0 (mainline 0x71028)", 0x71028);
+	}
 	gcc_ours.pll_vote = gcc_ours.pll_vote || !(rd(gcc.base + GCC_PLL_VOTE) & GCC_PLL_VOTE_GPU_DIV);
 	gcc_ours.memnoc = gcc_ours.memnoc || !(rd(gcc.base + GCC_GPU_MEMNOC_GFX_CBCR) & CBCR_ENABLE);
 	gcc_ours.snoc = gcc_ours.snoc || !(rd(gcc.base + GCC_GPU_SNOC_DVM_GFX_CBCR) & CBCR_ENABLE);
@@ -685,11 +755,22 @@ step_clocks(void)
 
 	announce("in the GPU's clock controller: the GMU's clock to 200 MHz, the hub's to 150 MHz");
 	if (!clock_source("gmu_clk_src", GPUCC_GMU_RCGR, RCG_GPLL0_DIV(3)) ||       /* 300 MHz / 1.5 */
-	    !clock_source("hub_clk_src", GPUCC_HUB_RCGR, RCG_GPLL0_DIV(4))) {       /* 300 MHz / 2 */
+	    (!gpu_profile->legacy_gmu && !clock_source("hub_clk_src", GPUCC_HUB_RCGR, RCG_GPLL0_DIV(4)))) {       /* 300 MHz / 2 (the A618 has no hub) */
 		return false;
 	}
 
 	announce("in the GPU's clock controller: the clocks of the GMU and of the SMMU on");
+	if (gpu_profile->legacy_gmu) {
+		/* only the A618's three (spec 043 section 4): the status bits of cxo and cx_gmu are believed; the clock counter's registers are another layout, not ported: no measurement yet */
+		if (!clock_on(&gpucc, "cxo", GPUCC_CXO_CBCR, true) ||
+		    !clock_on(&gpucc, "ahb", GPUCC_AHB_CBCR, false) ||
+		    !clock_on(&gpucc, "cx_gmu", GPUCC_CX_GMU_CBCR, true)) {
+			return false;
+		}
+		get(&gpucc, "gmu_clk_src command", GPUCC_GMU_RCGR);
+		get(&gpucc, "gmu_clk_src source", GPUCC_GMU_RCGR + 4);
+		return measure_clocks();
+	}
 	if (!clock_on(&gpucc, "cb", GPUCC_CB_CBCR, false) ||
 	    !clock_on(&gpucc, "cxo", GPUCC_CXO_CBCR, true) ||
 	    !clock_on(&gpucc, "ahb", GPUCC_AHB_CBCR, false) ||
@@ -711,15 +792,17 @@ step_clocks(void)
  * result as "clk_measure"; registers, selections and procedure are its debugcc-yupik.c and
  * clk-debug.c (mainline Linux has no counterpart).
  */
-#define GCC_DEBUG_MUX           0x62000         /* [9:0] which clock goes to the counter */
+#define GCC_DEBUG_MUX           (GEN1 ? 0x62008 : 0x62000)         /* [9:0] which clock goes to the counter */
+/* the legacy GMU's SoC (gcc-sc7180, debugcc-sorrel) lays the debug and counter registers out differently (spec 043 section 4) */
+#define GEN1                    (gpu_profile != NULL && gpu_profile->legacy_gmu)
 #define GCC_DEBUG_MUX_GPUCC     (gpu_profile ? gpu_profile->gcc_debug_gpucc : 0x146)
-#define GCC_DEBUG_DIV           0x62004         /* [3:0] divider - 1; both controllers divide by 2 */
-#define GCC_DEBUG_CBCR          0x62008
-#define GCC_XO_DIV4_CBCR        0x6200c         /* the counter's time base: the crystal / 4, 4.8 MHz */
-#define GCC_MEASURE_CTL         0x62038         /* [19:0] how many ticks of the time base to count for */
+#define GCC_DEBUG_DIV           (GEN1 ? 0x62000 : 0x62004)         /* [3:0] divider - 1; both controllers divide by 2 */
+#define GCC_DEBUG_CBCR          (GEN1 ? 0x62004 : 0x62008)
+#define GCC_XO_DIV4_CBCR        (GEN1 ? 0x43008 : 0x6200c)         /* the counter's time base: the crystal / 4, 4.8 MHz */
+#define GCC_MEASURE_CTL         (GEN1 ? 0x62024 : 0x62038)         /* [19:0] how many ticks of the time base to count for */
 #define MEASURE_RUN             (1u << 20)
 #define MEASURE_CLEAR           (1u << 21)
-#define GCC_MEASURE_STATUS      0x6203c         /* [24:0] the count */
+#define GCC_MEASURE_STATUS      (GEN1 ? 0x62028 : 0x6203c)         /* [24:0] the count */
 #define MEASURE_DONE            (1u << 25)
 #define MEASURE_BRIEF           0x1000          /* ticks: a millisecond */
 #define MEASURE_FULL            0x20000         /* 27 ms */
@@ -728,11 +811,11 @@ step_clocks(void)
 #define GPUCC_DEBUG_CBCR        0x1100
 #define GPUCC_DEBUG_MUX         0x1568          /* [7:0] which of the GPU's clocks */
 #define GPUCC_DEBUG_CXO_AON     0x0b
-#define GPUCC_DEBUG_GX_GFX3D    0x0d            /* the 3D core's own clock */
-#define GPUCC_DEBUG_GX_GMU      0x11
-#define GPUCC_DEBUG_AHB         0x12
-#define GPUCC_DEBUG_CX_GMU      0x1a
-#define GPUCC_DEBUG_CXO         0x1b
+#define GPUCC_DEBUG_GX_GFX3D    (GEN1 ? 0x0c : 0x0d)            /* the 3D core's own clock */
+#define GPUCC_DEBUG_GX_GMU      (GEN1 ? 0x10 : 0x11)
+#define GPUCC_DEBUG_AHB         (GEN1 ? 0x11 : 0x12)
+#define GPUCC_DEBUG_CX_GMU      (GEN1 ? 0x19 : 0x1a)
+#define GPUCC_DEBUG_CXO         (GEN1 ? 0x0a : 0x1b)
 #define GPUCC_DEBUG_HUB_CX_INT  0x1c
 #define GPUCC_DEBUG_CB          0x26
 #define GPUCC_DEBUG_HUB_AON     0x27
@@ -832,7 +915,7 @@ measure_quietly(uint32_t select)
 static bool
 measure_clocks(void)
 {
-	static const struct {
+	const struct {          /* (not static: the selectors are the board's) */
 		const char *name;
 		uint32_t select;
 	} clocks[] = {
@@ -855,6 +938,10 @@ measure_clocks(void)
 		return false;
 	}
 	for (unsigned i = 0; i < sizeof(clocks) / sizeof(clocks[0]); i++) {
+		if (GEN1 && (clocks[i].select == GPUCC_DEBUG_HUB_CX_INT || clocks[i].select == GPUCC_DEBUG_HUB_AON ||
+		    clocks[i].select == GPUCC_DEBUG_CB)) {
+			continue;       /* (the A618 has none of the three) */
+		}
 		hz = measure_quietly(clocks[i].select);
 		if (hz == MEASURE_FAILED) {
 			printf("adreno: %u: measured: %s: the counter did not finish\n", step, clocks[i].name);
@@ -895,7 +982,7 @@ cx_ready(void)
 	if (!gpucc_answers()) {
 		return false;
 	}
-	gmu_clock = rd(gpucc.base + GPUCC_CX_GMU_CBCR);
+	gmu_clock = rdw(&gpucc, GPUCC_CX_GMU_CBCR);
 	if (!cx_is_on() || (gmu_clock & (CBCR_ENABLE | CBCR_OFF)) != CBCR_ENABLE) {
 		printf("adreno: %u: needs CX on (it is %s) and the GMU's clock running (cx_gmu %#x): steps 4 and 5\n", step,
 		    cx_is_on() ? "on" : "off", gmu_clock);
@@ -937,6 +1024,11 @@ static struct block gmu = { "gmu", 0, 0x34000 };                        /* soc: 
 #define GMU_AO_HOST_INTERRUPT_STATUS GMU_WORD(0x9305)
 #define GMU_RSCC_CONTROL_ACK    GMU_WORD(0x9308)
 #define GMU_AO_GPU_CX_BUSY_STATUS GMU_WORD(0x930c)
+#define GMU_AO_GPU_CX_BUSY_STATUS2 GMU_WORD(0x930d)     /* a6xx_gmu.xml */
+#define GMU_AO_GPU_CX_BUSY_MASK GMU_WORD(0x930e)
+#define GMU_BOOT_SLUMBER_OPTION GMU_WORD(0x23f8)        /* in the data memory: the legacy GMU's mailbox (a6xx_gmu.xml) */
+#define GMU_GX_VOTE_IDX         GMU_WORD(0x23f9)
+#define GMU_MX_VOTE_IDX         GMU_WORD(0x23fa)
 #define GMU_AHB_FENCE_STATUS    GMU_WORD(0x9313)
 
 /*
@@ -963,6 +1055,10 @@ step_first_words(void)
 		return false;
 	}
 	announce("read registers of the GMU: the first words from the GPU block itself");
+	if (GEN1) {
+		/* the first access to the GMU's block on this SoC: one register that answers whenever CX and its clocks are up */
+		get(&gmu, "always_on_counter_l, the very first read", GMU_ALWAYS_ON_COUNTER_L);
+	}
 	get(&gmu, "cm3_sysreset", GMU_CM3_SYSRESET);
 	get(&gmu, "cm3_boot_config", GMU_CM3_BOOT_CONFIG);
 	get(&gmu, "cm3_fw_init_result", GMU_CM3_FW_INIT_RESULT);
@@ -990,9 +1086,11 @@ step_first_words(void)
 	}
 
 	announce("read the GPU's bus interface and the CX odds and ends");
-	get(&gbif, "scache_cntl0", GBIF_SCACHE_CNTL0);
-	get(&gbif, "halt", GBIF_HALT);
-	get(&gbif, "halt_ack", GBIF_HALT_ACK);
+	if (!GEN1) {    /* (the A618's GBIF is not read yet: in the 3D core's block) */
+		get(&gbif, "scache_cntl0", GBIF_SCACHE_CNTL0);
+		get(&gbif, "halt", GBIF_HALT);
+		get(&gbif, "halt_ack", GBIF_HALT_ACK);
+	}
 	get(&cx_misc, "system_cache_cntl_0", CX_MISC_SYSTEM_CACHE_CNTL_0);
 	get(&cx_misc, "system_cache_cntl_1", CX_MISC_SYSTEM_CACHE_CNTL_1);
 	return true;
@@ -1010,6 +1108,7 @@ static struct block rscc = { "rscc", 0, 0x2000 };                       /* soc: 
 #define RSCC_PDC_SLAVE_ID_DRV0  (4 * 0x00b)
 #define RSCC_SEQ_BUSY_DRV0      (4 * 0x101)
 #define RSCC_SEQ_MEM_0_DRV0     (4 * 0x180)
+#define RSCC_PROGRAM_0          (GEN1 ? 0xa7a506a0u : 0xeaaae5a0u)     /* the first word of the RSCC's program: the legacy GMU's, the A650 family's */
 #define RSCC_TCS0_DRV0_STATUS   (4 * 0x346)
 #define RSCC_ASLEEP             (1u << 16)      /* of rsc_status0: handed over to the always-on sequencer */
 #define RSCC_DRV_CONFIG         0x00c
@@ -1205,7 +1304,7 @@ step_gmu_memory(void)
 
 #define SMMU_S2CR_FAULT         (2u << 16)
 #define SMMU_SMR_VALID          (1u << 31)
-#define SMMU_STREAM_MASK        0x400           /* dt: the second cell of every "iommus" of this SMMU */
+#define SMMU_STREAM_MASK        (GEN1 ? 0u : 0x400u)    /* dt: the second cell of every "iommus" of this SMMU; the A618's SMMU has 3-bit stream ids (spec 044 section 3.2) */
 #define SMMU_SCTLR_ON           (1u << 0 | 1u << 1 | 1u << 2 | 1u << 5 | 1u << 12) /* on; faults recorded, no interrupt */
 
 /* Push what this processor has written to a stretch of memory out of its cache, and forget it: the GPU block reads memory. */
@@ -1625,7 +1724,7 @@ zap_header(uint64_t *phys)
 	uint64_t size = 0;
 	uint32_t segments, hashes;
 
-	header = image_file(gpu_profile ? gpu_profile->firmware_directory : "fw", "a660_zap.mdt", &size);
+	header = image_file(gpu_profile ? gpu_profile->firmware_directory : "fw", FW_ZAP_MDT, &size);
 	if (header == NULL) {
 		return false;
 	}
@@ -1697,6 +1796,17 @@ step_zap_signature(void)
 #define GMU_HFI_ADDRESS         0x60006000u
 #define GMU_STREAM              5
 #define GMU_MATCH               1               /* entry of the stream table; 0 is kept for the 3D core */
+#define GMU_GEN1_DTCM_ADDRESS   0x00040000u     /* a6xx_gmu_fw_load: the data memory before the 650 family */
+#define GMU_RAW_MAX             0x8000u         /* the legacy GMU's firmware: one raw image of code then data memory */
+/* the legacy GMU's memory (spec 044 section 3.2: KGSL's ranges with Linux's sizes), all through the GPU SMMU, stream 5 */
+#define GMU_GEN1_ICACHE_ADDRESS 0x00004000u
+#define GMU_GEN1_DCACHE_ADDRESS 0x00044000u
+#define GMU_GEN1_CACHE_SIZE     0x3c000u
+#define GMU_GEN1_DUMMY_ADDRESS  0x60000000u     /* the first allocation, as KGSL has it */
+#define GMU_GEN1_HFI_ADDRESS    0x60100000u
+#define GMU_GEN1_DEBUG_ADDRESS  0x60200000u
+#define GMU_GEN1_LOG_ADDRESS    0x60300000u
+#define GMU_GEN1_BUFFER_SIZE    0x4000u
 
 struct gmu_firmware_block {
 	uint32_t address, size, type, value;
@@ -1706,10 +1816,12 @@ struct gmu_firmware_block {
 
 static struct gpu_space gmu_space = { .name = "the GMU", .context = 1 };
 static struct gpu_block gmu_blocks[12], gmu_log, gmu_hfi;
+static struct gpu_block gmu_dummy, gmu_icache, gmu_dcache, gmu_debug;      /* (the legacy GMU's: the log and the message table are the two above) */
 static unsigned gmu_block_count;
 static const uint8_t *gmu_firmware;
 static uint64_t gmu_firmware_size;
 static bool gmu_space_is_on, gmu_runs, gmu_talks, core_is_on, rsc_awake, cx_off;
+static bool gx_booted;                  /* the legacy GMU was asked to boot the 3D core (G8d): every stop path takes it down */
 static void gmu_post_mortem(void);
 
 static bool
@@ -1724,8 +1836,50 @@ step_gmu_space(void)
 	if (!cx_ready()) {
 		return false;
 	}
+	if (GEN1) {
+		uint32_t sp, start;
+
+		announce("find the legacy GMU's firmware in the small image and check its form: one raw image of its code "
+		    "and data memory; no memory for the GMU and no SMMU context yet (spec 044, G7c)");
+		gmu_firmware = image_file(gpu_profile->firmware_directory, FW_GMU, &gmu_firmware_size);
+		if (gmu_firmware == NULL) {
+			return false;
+		}
+		if (gmu_firmware_size < 8 || gmu_firmware_size > GMU_RAW_MAX || (gmu_firmware_size & 3)) {
+			printf("adreno: %u: %llu bytes: not a legacy GMU image (at most %#x, whole words)\n", step,
+			    gmu_firmware_size, GMU_RAW_MAX);
+			gmu_firmware = NULL;
+			return false;
+		}
+		memcpy(&sp, gmu_firmware, 4);
+		memcpy(&start, gmu_firmware + 4, 4);
+		if (sp - GMU_GEN1_DTCM_ADDRESS > GMU_TCM_SIZE || !(start & 1) || start >= GMU_TCM_SIZE) {
+			printf("adreno: %u: its first two words are not a stack in the data memory and a start in the code "
+			    "memory: not the legacy form\n", step);
+			gmu_firmware = NULL;
+			return false;
+		}
+		printf("adreno: %u: a raw image of %llu bytes, stack in the data memory, start in the code memory: the "
+		    "legacy form\n", step, gmu_firmware_size);
+		/* the memory the GMU's requests reach, and the SMMU context and stream that map it (the first writes to the SMMU) */
+		if (!block_new(&gmu_space, &gmu_dummy, GMU_GEN1_DUMMY_ADDRESS, 0x1000, PTE_GMU) ||
+		    !block_new(&gmu_space, &gmu_icache, GMU_GEN1_ICACHE_ADDRESS, GMU_GEN1_CACHE_SIZE, PTE_GMU) ||
+		    !block_new(&gmu_space, &gmu_dcache, GMU_GEN1_DCACHE_ADDRESS, GMU_GEN1_CACHE_SIZE, PTE_GMU) ||
+		    !block_new(&gmu_space, &gmu_hfi, GMU_GEN1_HFI_ADDRESS, GMU_GEN1_BUFFER_SIZE, PTE_GMU | PTE_UNPRIVILEGED) ||
+		    !block_new(&gmu_space, &gmu_debug, GMU_GEN1_DEBUG_ADDRESS, GMU_GEN1_BUFFER_SIZE, PTE_GMU | PTE_UNPRIVILEGED) ||
+		    !block_new(&gmu_space, &gmu_log, GMU_GEN1_LOG_ADDRESS, GMU_GEN1_BUFFER_SIZE, PTE_GMU | PTE_UNPRIVILEGED)) {
+			return false;
+		}
+		announce("give the SMMU's context 1 these tables and send the GMU's requests (stream 5, mask 0) through it: "
+		    "the first writes to the SMMU, the global ones (cbar, cba2r, s2cr, smr) through the hypervisor");
+		if (!smmu_layout()) {
+			return false;
+		}
+		gmu_space_is_on = true;         /* whatever of it has been written by the time something fails is taken back */
+		return space_on(&gmu_space, GMU_MATCH, GMU_STREAM);
+	}
 	announce("find the GMU's firmware, fw/a660_gmu.bin, in the small image, and make the memory it asks for");
-	gmu_firmware = image_file(gpu_profile ? gpu_profile->firmware_directory : "fw", "a660_gmu.bin", &gmu_firmware_size);
+	gmu_firmware = image_file(gpu_profile ? gpu_profile->firmware_directory : "fw", FW_GMU, &gmu_firmware_size);
 	if (gmu_firmware == NULL) {
 		return false;
 	}
@@ -1767,6 +1921,60 @@ step_gmu_space(void)
 
 #define GMU_ITCM                GMU_WORD(0x0c00)
 
+/*
+ * The legacy GMU's firmware is one raw image (a6xx_gmu_fw_load with gmu->legacy; vendor's _load_legacy_gmu_fw):
+ * written from the code memory's first word on, its second 16K lands in the data memory (+ 0x7000). The
+ * processor is held in reset throughout and stays so (spec 044, G7a).
+ */
+static bool
+gmu_firmware_raw(void)
+{
+	uint32_t words = (uint32_t)(gmu_firmware_size / 4), wrong_code = 0, wrong_data = 0;
+
+	announce("load the legacy GMU's firmware through its registers: the GMU's block + 0x3000 on (its code "
+	    "memory, not written before) into + 0x7000 on (its data memory); its processor stays in reset");
+	if (get(&gmu, "cm3_fw_init_result", GMU_CM3_FW_INIT_RESULT) == 0xbabeface) {
+		printf("adreno: %u: firmware is running in the GMU: leaving its memory alone\n", step);
+		return false;
+	}
+	put(&gmu, "cm3_sysreset", GMU_CM3_SYSRESET, 1);
+	if (get(&gmu, "cm3_sysreset", GMU_CM3_SYSRESET) != 1) {
+		printf("adreno: %u: the GMU's processor is not held in reset: not loading\n", step);
+		return false;
+	}
+	snprintf(last_write, sizeof(last_write), "step %u is writing the legacy GMU's firmware", step);
+	for (uint32_t i = 0; i < words; i++) {
+		uint32_t word;
+
+		memcpy(&word, gmu_firmware + 4 * i, sizeof(word));
+		watch(gmu.name, gmu.phys + GMU_ITCM + 4 * i);
+		wr(gmu.base + GMU_ITCM + 4 * i, word);
+		watch(NULL, 0);
+	}
+	snprintf(last_write, sizeof(last_write), "step %u wrote the legacy GMU's firmware (%u words)", step, words);
+	for (uint32_t i = 0; i < words; i++) {
+		uint32_t word;
+
+		memcpy(&word, gmu_firmware + 4 * i, sizeof(word));
+		if (rdw(&gmu, GMU_ITCM + 4 * i) != word) {
+			if (4 * i < GMU_TCM_SIZE) {
+				wrong_code++;
+			} else {
+				wrong_data++;
+			}
+		}
+	}
+	if (wrong_code || wrong_data) {
+		printf("adreno: %u: words that do not read back as written: %u in the code memory (+ 0x3000), %u in the "
+		    "data memory (+ 0x7000), of %u\n", step, wrong_code, wrong_data, words);
+		return false;
+	}
+	printf("adreno: %u: THE LEGACY GMU'S FIRMWARE IS LOADED: %u words from %#x on read back as written; its "
+	    "processor stays in reset (cm3_sysreset %#x)\n", step, words, gmu.phys + GMU_ITCM,
+	    rdw(&gmu, GMU_CM3_SYSRESET));
+	return true;
+}
+
 static bool
 step_gmu_firmware(void)
 {
@@ -1774,6 +1982,9 @@ step_gmu_firmware(void)
 
 	if (!cx_ready() || gmu_firmware == NULL) {
 		return false;
+	}
+	if (GEN1) {
+		return gmu_firmware_raw();
 	}
 	announce("load the GMU's firmware: its first 16K of code and of data through the GMU's registers (its block "
 	    "+ 0x3000 and + 0x7000), the rest into the memory just made");
@@ -1855,6 +2066,9 @@ step_gmu_firmware(void)
 #define GMU_HFI_CTRL_INIT       GMU_WORD(0x5186)
 #define GMU_GMU2HOST_INTR_CLR   GMU_WORD(0x5191)
 #define GMU_GMU2HOST_INTR_INFO  GMU_WORD(0x5192)        /* bit 0: a message for us; bit 31: the 3D core is ours */
+#define GMU_GMU2HOST_INTR_MASK  GMU_WORD(0x5193)
+#define GMU_AO_HOST_INTERRUPT_CLR GMU_WORD(0x9304)      /* a6xx_gmu.xml */
+#define GMU_AO_HOST_INTERRUPT_MASK GMU_WORD(0x9306)
 #define GMU_HOST2GMU_INTR_SET   GMU_WORD(0x5194)        /* bit 0: a message for the GMU; bit 30, 31: see step 17 */
 #define GMU_RSCC_CONTROL_REQ    GMU_WORD(0x9307)
 #define GMU_AO_AHB_FENCE_CTRL   GMU_WORD(0x9310)
@@ -1875,8 +2089,24 @@ struct hfi_table {
 #define HFI_QUEUES              3               /* 0: ours to the GMU; 1: its answers; 2: its debugging messages */
 #define HFI_QUEUE_WORDS         1024
 #define HFI_QUEUE_AT(n)         (((uint32_t)sizeof(struct hfi_table) + 15) / 16 * 16 + 4096 * (n))
+#define HFI_QUEUE_OFFSET(n)     (GEN1 ? 0x1000u * ((n) + 1) : HFI_QUEUE_AT(n))     /* where queue n's words are, in the HFI page (the legacy GMU's: spec 044 section 3.4) */
 
 static volatile struct hfi_table *hfi;  /* the uncached view */
+
+static bool gmu_rscc_legacy(void);
+static bool gmu_pdc_look(void);
+static bool gmu_pdc_legacy(void);
+static bool gmu_start_legacy(void);
+static void gmu_force_off_legacy(void);
+static bool gbif_probe_legacy(void);
+static bool core_space_legacy(void);
+static bool gpu_set_legacy(void);
+static bool core_start_legacy(void);
+static bool zap_load_legacy(void);
+static struct block gpu;                /* (defined with its registers further down) */
+static bool gmu_boot_oob_legacy(void);
+static void gmu_slumber_legacy(void);
+static bool core_bus_halt(bool for_good);
 
 /*
  * Everything the vendor's driver writes before it lets the processor go (a6xx_gmu_register_config,
@@ -1888,6 +2118,9 @@ step_gmu_start(void)
 	static const uint8_t priority[HFI_QUEUES] = { 10, 10, 40 };
 	uint32_t result = 0;
 
+	if (GEN1) {
+		return gmu_rscc_legacy() && gmu_pdc_look() && gmu_pdc_legacy();     /* (G7b: its RSCC program; G7c: a look at the PDC; G7d: the PDC's program and the RSC's handshakes) */
+	}
 	if (!cx_ready() || !gmu_space_is_on) {
 		return false;
 	}
@@ -1979,6 +2212,7 @@ step_gmu_start(void)
  * firmware has started and before the message queues are).
  */
 static struct block pdc = { "pdc", 0, 0x10000 };        /* soc: adreno { } pdc (dt: qcom,gmu "kgsl_gmu_pdc_cfg") */
+static struct block pdc_seq = { "pdc_seq", 0, 0x1000 };                 /* soc: adreno { } pdc-seq: the always-on sequencer's program, the legacy GMU's G7c */
 #define PDC_GPU_ENABLE          (4 * 0x1140)
 #define PDC_GPU_SEQ_START_ADDR  (4 * 0x1148)
 #define RSCC_PDC_SEQ_START_ADDR (4 * 0x008)
@@ -1988,11 +2222,432 @@ static struct block pdc = { "pdc", 0, 0x10000 };        /* soc: adreno { } pdc (
 #define RSCC_HIDDEN_TCS_CMD0_DATA (4 * 0x00e)
 #define RSCC_OVERRIDE_START_ADDR (4 * 0x100)
 
+/*
+ * The legacy GMU's RSCC program and the words around it (Linux a6xx_gmu_rpmh_init, the non-A650 branch; the vendor's
+ * driver has the same words): written while the processor is held in reset, inside the GMU block (the RSCC is at the
+ * GMU's + 0x23000). No handshake with the sequencer, no PDC, nothing else (spec 044, G7b).
+ */
+static bool
+gmu_rscc_legacy(void)
+{
+	static const uint32_t program[5] = { 0xa7a506a0, 0xa1e6a6e7, 0xa2e081e1, 0xe9a982e2, 0x0020e8a8 };
+	uint32_t wrong = 0;
+
+	if (!cx_ready()) {
+		return false;
+	}
+	announce("give the legacy GMU's RPMh channel its sleep and wake program (rscc: the words only; no handshake, "
+	    "no pdc); its processor stays in reset");
+	if (get(&gmu, "cm3_sysreset", GMU_CM3_SYSRESET) != 1) {
+		printf("adreno: %u: the GMU's processor is not held in reset: not programming its RPMh channel\n", step);
+		return false;
+	}
+	put(&rscc, "rsc_status0_drv0", RSCC_RSC_STATUS0_DRV0, 1u << 24);
+	put(&rscc, "pdc_slave_id_drv0", RSCC_PDC_SLAVE_ID_DRV0, 1);
+	put(&rscc, "hidden_tcs_cmd0_data", RSCC_HIDDEN_TCS_CMD0_DATA, 0);
+	put(&rscc, "hidden_tcs_cmd0_addr", RSCC_HIDDEN_TCS_CMD0_ADDR, 0);
+	put(&rscc, "hidden_tcs_cmd1_data", RSCC_HIDDEN_TCS_CMD0_DATA + 4 * 2, 0);
+	put(&rscc, "hidden_tcs_cmd1_addr", RSCC_HIDDEN_TCS_CMD0_ADDR + 4 * 2, 0);
+	put(&rscc, "hidden_tcs_cmd2_data", RSCC_HIDDEN_TCS_CMD0_DATA + 4 * 4, 0x80000000);
+	put(&rscc, "hidden_tcs_cmd2_addr", RSCC_HIDDEN_TCS_CMD0_ADDR + 4 * 4, 0);
+	put(&rscc, "override_start_addr", RSCC_OVERRIDE_START_ADDR, 0);
+	put(&rscc, "pdc_seq_start_addr", RSCC_PDC_SEQ_START_ADDR, 0x4520);
+	put(&rscc, "pdc_match_value_lo", RSCC_PDC_MATCH_VALUE_LO, 0x4510);
+	put(&rscc, "pdc_match_value_hi", RSCC_PDC_MATCH_VALUE_HI, 0x4514);
+	for (unsigned i = 0; i < 5; i++) {
+		put(&rscc, "seq_mem_drv0", RSCC_SEQ_MEM_0_DRV0 + 4 * i, program[i]);
+	}
+	for (unsigned i = 0; i < 5; i++) {
+		if (get(&rscc, "seq_mem_drv0, read back", RSCC_SEQ_MEM_0_DRV0 + 4 * i) != program[i]) {
+			wrong++;
+		}
+	}
+	if (get(&rscc, "hidden_tcs_cmd2_data, read back", RSCC_HIDDEN_TCS_CMD0_DATA + 4 * 4) != 0x80000000) {
+		wrong++;
+	}
+	get(&rscc, "rsc_status0_drv0, read back", RSCC_RSC_STATUS0_DRV0);
+	get(&rscc, "pdc_slave_id_drv0, read back", RSCC_PDC_SLAVE_ID_DRV0);
+	if (wrong) {
+		printf("adreno: %u: %u of the RSCC's words do not read back as written\n", step, wrong);
+		return false;
+	}
+	printf("adreno: %u: THE LEGACY GMU'S RSCC PROGRAM IS WRITTEN: its 5 words and the command words read back as "
+	    "written; no handshake was made, the processor stays in reset\n", step);
+	return true;
+}
+
+/*
+ * The always-on sequencer's side (PDC) of the legacy GMU's power-down, and RPMh's names for the addresses its commands
+ * use: READS ONLY (spec 044, G7c). The first access to the PDC and its sequencer memory on this phone.
+ */
+static bool
+gmu_pdc_look(void)
+{
+	static const uint32_t addresses[] = { 0x30000, 0x30010, 0x30050, 0x30090, 0x50000, 0x5003c, 0x5000c, 0x5007c };
+
+	announce("look at the PDC: the always-on sequencer's part for the GPU (reads only)");
+	get(&pdc, "gpu_enable", PDC_GPU_ENABLE);
+	get(&pdc, "gpu_seq_start_addr", PDC_GPU_SEQ_START_ADDR);
+	for (unsigned tcs = 0; tcs < 2; tcs++) {
+		uint32_t base = tcs == 0 ? 4 * 0x1572 : 4 * 0x15d6;     /* the sleep TCS (1) and the wake TCS (3): control, enable bank, wait bank, command 0 */
+
+		get(&pdc, tcs == 0 ? "tcs1 control" : "tcs3 control", base);
+		get(&pdc, tcs == 0 ? "tcs1 cmd_enable_bank" : "tcs3 cmd_enable_bank", base + 4);
+		get(&pdc, tcs == 0 ? "tcs1 cmd_wait_for_cmpl_bank" : "tcs3 cmd_wait_for_cmpl_bank", base + 8);
+		get(&pdc, tcs == 0 ? "tcs1 cmd0 msgid" : "tcs3 cmd0 msgid", base + 12);
+		get(&pdc, tcs == 0 ? "tcs1 cmd0 addr" : "tcs3 cmd0 addr", base + 16);
+		get(&pdc, tcs == 0 ? "tcs1 cmd0 data" : "tcs3 cmd0 data", base + 20);
+	}
+	if (pdc_seq.phys == 0) {
+		printf("adreno: %u: the board data has no pdc-seq block: its memory is not read\n", step);
+	} else {
+		for (unsigned i = 0; i < 5; i++) {
+			get(&pdc_seq, "pdc_seq mem", 4 * i);
+		}
+	}
+	announce("ask the command database what RPMh has at the addresses the GMU's commands use");
+	for (unsigned i = 0; i < sizeof(addresses) / sizeof(addresses[0]); i++) {
+		show_rpmh_address(addresses[i]);
+	}
+	return true;
+}
+
+/*
+ * The legacy GMU's PDC program and the RSC's two handshakes (Linux a6xx_gmu_rpmh_init, the non-A650 branch; the vendor's
+ * a6xx_load_pdc_ucode; a6xx_rpmh_stop and a6xx_rpmh_start): spec 044, G7d. The first WRITES to the PDC and to its
+ * sequencer memory (AOSS, outside the GPU block). The addresses of the three commands are what RPMh's command database
+ * has for the rails by name; the values are the fixed tables of both drivers (data = a level's index in the rail's list).
+ * The GMU's processor stays in reset. At the end the RSC is awake (rsc_awake): gpu_block_stop() puts it to sleep again.
+ */
+static bool
+gmu_pdc_legacy(void)
+{
+	static const uint32_t sequence[5] = { 0xfebea1e1, 0xa5a4a3a2, 0x8382a6e0, 0xbce3e284, 0x002081fc };
+	static const uint32_t sleep_data[3] = { 1, 0, 0 };      /* mx, cx, xo */
+	static const uint32_t wake_data[3] = { 2, 2, 3 };
+	static const char *const rails[3] = { "mx.lvl", "cx.lvl", "xo.lvl" };
+	static const unsigned levels_needed[3] = { 3, 3, 4 };   /* the wake data names index 2, 2 and 3 of the rails' lists */
+	uint32_t address[3], wrong = 0;
+
+	if (pdc_seq.phys == 0) {
+		printf("adreno: %u: the board data has no pdc-seq block: not programming the PDC\n", step);
+		return false;
+	}
+	for (unsigned i = 0; i < 3; i++) {
+		uint16_t levels[16];
+		unsigned count = 0;
+
+		address[i] = rpmh_resource(rails[i], levels, &count);
+		if (address[i] == 0 || count < levels_needed[i]) {
+			printf("adreno: %u: RPMh has no \"%s\" with %u levels (%u): not programming the PDC\n", step, rails[i],
+			    levels_needed[i], count);
+			return false;
+		}
+	}
+	if (get(&gmu, "cm3_sysreset", GMU_CM3_SYSRESET) != 1) {
+		printf("adreno: %u: the GMU's processor is not held in reset: not programming the PDC\n", step);
+		return false;
+	}
+	announce("write the legacy GMU's program into the PDC: its sequencer's memory, the sleep and wake commands "
+	    "(mx, cx, xo rails), and enable it (the first writes to the PDC; the always-on part of the SoC)");
+	for (unsigned i = 0; i < 5; i++) {
+		put(&pdc_seq, "pdc_seq mem", 4 * i, sequence[i]);
+	}
+	for (unsigned tcs = 0; tcs < 2; tcs++) {
+		uint32_t base = tcs == 0 ? 4 * 0x1572 : 4 * 0x15d6;     /* control; +4 enable bank; +8 wait bank; +12 command 0 */
+		const uint32_t *data = tcs == 0 ? sleep_data : wake_data;
+
+		put(&pdc, tcs == 0 ? "tcs1 cmd_enable_bank" : "tcs3 cmd_enable_bank", base + 4, 7);
+		put(&pdc, tcs == 0 ? "tcs1 cmd_wait_for_cmpl_bank" : "tcs3 cmd_wait_for_cmpl_bank", base + 8, 0);
+		put(&pdc, tcs == 0 ? "tcs1 control" : "tcs3 control", base, 0);
+		for (unsigned n = 0; n < 3; n++) {
+			uint32_t command = base + 12 + 16 * n;
+
+			put(&pdc, tcs == 0 ? "tcs1 cmd msgid" : "tcs3 cmd msgid", command, 0x10108);
+			put(&pdc, tcs == 0 ? "tcs1 cmd addr" : "tcs3 cmd addr", command + 4, address[n]);
+			put(&pdc, tcs == 0 ? "tcs1 cmd data" : "tcs3 cmd data", command + 8, data[n]);
+		}
+	}
+	put(&pdc, "gpu_seq_start_addr", PDC_GPU_SEQ_START_ADDR, 0);
+	put(&pdc, "gpu_enable", PDC_GPU_ENABLE, 0x80000001);
+
+	for (unsigned i = 0; i < 5; i++) {
+		if (get(&pdc_seq, "pdc_seq mem, read back", 4 * i) != sequence[i]) {
+			wrong++;
+		}
+	}
+	for (unsigned tcs = 0; tcs < 2; tcs++) {
+		uint32_t base = tcs == 0 ? 4 * 0x1572 : 4 * 0x15d6;
+		const uint32_t *data = tcs == 0 ? sleep_data : wake_data;
+
+		if (get(&pdc, tcs == 0 ? "tcs1 cmd_enable_bank, read back" : "tcs3 cmd_enable_bank, read back", base + 4) != 7) {
+			wrong++;
+		}
+		for (unsigned n = 0; n < 3; n++) {
+			uint32_t command = base + 12 + 16 * n;
+
+			if (get(&pdc, tcs == 0 ? "tcs1 cmd addr, read back" : "tcs3 cmd addr, read back", command + 4) != address[n] ||
+			    get(&pdc, tcs == 0 ? "tcs1 cmd data, read back" : "tcs3 cmd data, read back", command + 8) != data[n]) {
+				wrong++;
+			}
+		}
+	}
+	if (get(&pdc, "gpu_enable, read back", PDC_GPU_ENABLE) != 0x80000001) {
+		wrong++;
+	}
+	if (wrong) {
+		printf("adreno: %u: %u of the PDC's words do not read back as written: no handshake\n", step, wrong);
+		return false;
+	}
+	printf("adreno: %u: THE LEGACY GMU'S PDC PROGRAM IS WRITTEN AND READ BACK\n", step);
+
+	announce("hand the GMU's RPMh channel to the always-on sequencer (a6xx_rpmh_stop: control request 1, wait for "
+	    "'asleep'), then take it back (a6xx_rpmh_start: request 2, wait for the acknowledgement and an idle sequencer)");
+	put(&gmu, "rscc_control_req", GMU_RSCC_CONTROL_REQ, 1);
+	if (!wait_for(&rscc, RSCC_RSC_STATUS0_DRV0, RSCC_ASLEEP, RSCC_ASLEEP, 100)) {
+		get(&rscc, "rsc_status0_drv0", RSCC_RSC_STATUS0_DRV0);
+		get(&rscc, "seq_busy_drv0", RSCC_SEQ_BUSY_DRV0);
+		put(&gmu, "rscc_control_req", GMU_RSCC_CONTROL_REQ, 0);
+		printf("adreno: %u: the GMU's RPMh channel does not go to sleep\n", step);
+		return false;
+	}
+	get(&rscc, "rsc_status0_drv0, asleep", RSCC_RSC_STATUS0_DRV0);
+	put(&gmu, "rscc_control_req", GMU_RSCC_CONTROL_REQ, 0);
+	put(&gmu, "rscc_control_req", GMU_RSCC_CONTROL_REQ, 2);
+	if (!wait_for(&gmu, GMU_RSCC_CONTROL_ACK, 2, 2, 100) || !wait_for(&rscc, RSCC_SEQ_BUSY_DRV0, ~0u, 0, 100)) {
+		get(&gmu, "rscc_control_ack", GMU_RSCC_CONTROL_ACK);
+		get(&rscc, "seq_busy_drv0", RSCC_SEQ_BUSY_DRV0);
+		put(&gmu, "rscc_control_req", GMU_RSCC_CONTROL_REQ, 0);
+		printf("adreno: %u: the GMU's RPMh channel does not wake\n", step);
+		return false;
+	}
+	get(&gmu, "rscc_control_ack", GMU_RSCC_CONTROL_ACK);
+	put(&gmu, "rscc_control_req", GMU_RSCC_CONTROL_REQ, 0);
+	get(&rscc, "rsc_status0_drv0, awake", RSCC_RSC_STATUS0_DRV0);
+	get(&rscc, "seq_busy_drv0", RSCC_SEQ_BUSY_DRV0);
+	rsc_awake = true;
+	printf("adreno: %u: THE LEGACY GMU'S RPMh CHANNEL SLEEPS AND WAKES THROUGH THE PDC\n", step);
+	return true;
+}
+
+/* What can be read of the 3D core's power without touching its block; the clocks only when its switch says it has power. */
+static void
+gx_report(const char *when)
+{
+	printf("adreno: %u: the 3D core's power, %s:\n", step, when);
+	if (get(&gpucc, "gx_gdscr", GPUCC_GX_GDSCR) & GDSC_POWER_ON) {
+		printf("adreno: %u: THE 3D CORE'S SWITCH SAYS IT HAS POWER\n", step);
+		printf("adreno: %u: gx_gfx3d clock %u Hz, gx_gmu clock %u Hz\n", step, measure_quietly(GPUCC_DEBUG_GX_GFX3D),
+		    measure_quietly(GPUCC_DEBUG_GX_GMU));
+	}
+	get(&gmu, "sptprac_pwr_clk_status", GMU_SPTPRAC_PWR_CLK_STATUS);
+	get(&gmu, "rpmh_power_state", GMU_RPMH_POWER_STATE);
+	get(&gpucc, "gx_domain_misc", GPUCC_GX_DOMAIN_MISC);
+	get(&gmu, "ao_gpu_cx_busy_status", GMU_AO_GPU_CX_BUSY_STATUS);
+	get(&smmu, "sgfsr", SMMU_SGFSR);
+}
+
+/*
+ * THE FIRST TIME THE 3D CORE CAN GET POWER (spec 045 section 3.3, G8d): the legacy GMU is asked to boot the GPU (Linux
+ * a6xx_gmu_gfx_rail_on): the mailbox says "no slumber option", the lowest GX and MX vote index (2: 267 MHz, vote 0x00400202),
+ * and request bit 22 is raised; the answer is bit 30 of gmu2host_intr_info (raw status, G8a). Nothing of the 3D core's block
+ * is touched. gx_booted is set BEFORE the request, so that every stop path (and a panic) takes the core down again.
+ */
+static bool
+gmu_boot_oob_legacy(void)
+{
+	uint32_t info = 0;
+
+	need(&gpu);             /* (the stop paths halt the bus interface with raw accesses: both blocks mapped first, spec 045 3.1) */
+	need(&gbif);
+	announce("G8d, THE FIRST TIME THE 3D CORE CAN GET POWER: ask the legacy GMU to boot the GPU (mailbox: no slumber option, "
+	    "lowest GX and MX votes; request bit 22, answer bit 30); nothing of the 3D core's block is touched");
+	gx_report("before the request");
+	put(&gmu, "boot_slumber_option", GMU_BOOT_SLUMBER_OPTION, 0);
+	put(&gmu, "gx_vote_idx", GMU_GX_VOTE_IDX, 2);
+	put(&gmu, "mx_vote_idx", GMU_MX_VOTE_IDX, 2);
+	if (get(&gmu, "boot_slumber_option", GMU_BOOT_SLUMBER_OPTION) != 0 || get(&gmu, "gx_vote_idx", GMU_GX_VOTE_IDX) != 2 ||
+	    get(&gmu, "mx_vote_idx", GMU_MX_VOTE_IDX) != 2) {
+		printf("adreno: %u: the mailbox does not hold what was written: no request\n", step);
+		return false;
+	}
+	gx_booted = true;
+	put(&gmu, "host2gmu_intr_set (the boot request)", GMU_HOST2GMU_INTR_SET, 1u << 22);
+	for (int i = 0; i < 1000 && !(info & (1u << 30)); i++) {
+		sleep_us(100);
+		info = rdw(&gmu, GMU_GMU2HOST_INTR_INFO);
+	}
+	if (info & (1u << 30)) {
+		put(&gmu, "gmu2host_intr_clr", GMU_GMU2HOST_INTR_CLR, 1u << 30);
+	}
+	printf("adreno: %u: gmu2host_intr_info %#x after the request: %s\n", step, info,
+	    (info & (1u << 30)) ? "THE GMU ANSWERED THE BOOT REQUEST (bit 30)" : "NO ANSWER within 100 ms");
+	gx_report("at once");
+	sleep_us(1000);
+	gx_report("1 ms later");
+	sleep_us(100000);
+	gx_report("100 ms later");
+	return (info & (1u << 30)) != 0;
+}
+
+/*
+ * The legacy GMU's start, rehearsed (Linux a6xx_gmu_fw_start and a6xx_hfi_start_v1's table; vendor's a6xx_gmu_register_config
+ * and a6xx_gmu_power_config; spec 044 sections 3.4 and 3.7, G7e): the interrupts masked, the message table (HFI v1, two
+ * queues) in memory, and every register the firmware reads at its start written and read back. The processor is NOT
+ * released (cm3_sysreset stays 1): G7f adds that one thing. Nothing of the 3D core is touched.
+ */
+static bool
+gmu_start_legacy(void)
+{
+	static const struct {
+		const char *name;
+		uint32_t offset, value, mask;   /* mask: the bits that read back (G7e: the cache and bus configuration reads 0, bit 14 of cm3_cfg is not kept) */
+	} registers[] = {
+		{ "general_7", GMU_GENERAL_7, 1, 0xffffffff },
+		{ "cm3_fw_init_result", GMU_CM3_FW_INIT_RESULT, 0, 0xffffffff },
+		{ "cm3_boot_config", GMU_CM3_BOOT_CONFIG, 2, 0xffffffff },
+		{ "hfi_qtbl_addr", GMU_HFI_QTBL_ADDR, GMU_GEN1_HFI_ADDRESS, 0xffffffff },
+		{ "hfi_qtbl_info", GMU_HFI_QTBL_INFO, 1, 0xffffffff },
+		{ "ahb_fence_range_0", GMU_AHB_FENCE_RANGE_0, 1u << 31 | (0xa << 2) << 18 | 0x8a0, 0xffffffff },
+		{ "cm3_cfg", GMU_CM3_CFG, 0x4052, 0x3fff },
+		{ "pwr_col_cp_resp", GMU_PWR_COL_CP_RESP, 0, 0xffffffff },
+		{ "pwr_col_cp_msg", GMU_PWR_COL_CP_MSG, GMU_GEN1_LOG_ADDRESS | (GMU_GEN1_BUFFER_SIZE / 4096 - 1), 0xffffffff },
+		{ "sys_bus_config", GMU_SYS_BUS_CONFIG, 1, 0 },
+		{ "icache_config", GMU_ICACHE_CONFIG, 1, 0 },
+		{ "dcache_config", GMU_DCACHE_CONFIG, 1, 0 },
+		{ "pwr_col_inter_frame_ctrl", GMU_PWR_COL_INTER_FRAME_CTRL, 0x9c40400, 0xffffffff },
+	};
+	uint32_t wrong = 0, result = 0;
+
+	if (!cx_ready() || !gmu_space_is_on || !rsc_awake) {
+		printf("adreno: %u: needs CX, the GMU's SMMU stream and the awake RPMh channel: steps 4, 13 and 15\n", step);
+		return false;
+	}
+	announce("rehearse the legacy GMU's start: its interrupts masked, the message table (HFI v1: two queues) in memory, "
+	    "every start register written and read back; its processor stays in reset");
+	if (get(&gmu, "cm3_sysreset", GMU_CM3_SYSRESET) != 1) {
+		printf("adreno: %u: the GMU's processor is not held in reset: not configuring it while it runs\n", step);
+		return false;
+	}
+	if (rdw(&rscc, RSCC_RSC_STATUS0_DRV0) & RSCC_ASLEEP) {
+		printf("adreno: %u: the GMU's RPMh channel is asleep: not configuring\n", step);
+		return false;
+	}
+	if (get(&gpucc, "gx_gdscr", GPUCC_GX_GDSCR) & GDSC_POWER_ON) {
+		printf("adreno: %u: THE 3D CORE HAS POWER: not configuring the GMU\n", step);
+		return false;
+	}
+	hfi = (volatile struct hfi_table *)block_uncached(&gmu_hfi);
+	if (hfi == NULL) {
+		printf("adreno: %u: the page for the messages is not in one piece\n", step);
+		return false;
+	}
+	hfi->version = 0;
+	hfi->words = 6 + 2 * 12;                /* the header and two queue headers, in words (the vendor's way) */
+	hfi->first_queue = 6;
+	hfi->queue_words = sizeof(struct hfi_queue) / 4;
+	hfi->queues = hfi->active_queues = 2;
+	for (unsigned i = 0; i < 2; i++) {
+		hfi->queue[i].status = 1;
+		hfi->queue[i].start = GMU_GEN1_HFI_ADDRESS + 0x1000 * (i + 1);
+		hfi->queue[i].type = 10u << 8 | (i == 0 ? 0u : 4u);
+		hfi->queue[i].words = HFI_QUEUE_WORDS;
+		hfi->queue[i].message_words = 0;
+		hfi->queue[i].unused[0] = 0;    /* dropped */
+		hfi->queue[i].unused[1] = 1;    /* rx_wm */
+		hfi->queue[i].unused[2] = 1;    /* tx_wm */
+		hfi->queue[i].unused[3] = 1;    /* rx_request */
+		hfi->queue[i].unused[4] = 0;    /* tx_request */
+		hfi->queue[i].read = hfi->queue[i].write = 0;
+	}
+	to_memory((vm_offset_t)hfi, gmu_hfi.size);
+	printf("adreno: %u: the message table: version %u, %u words, %u queues (ids %u and %u), at the GMU's %#x\n", step,
+	    hfi->version, hfi->words, hfi->queues, hfi->queue[0].type & 0xff, hfi->queue[1].type & 0xff, GMU_GEN1_HFI_ADDRESS);
+
+	put(&gmu, "ao_host_interrupt_clr", GMU_AO_HOST_INTERRUPT_CLR, 0xffffffff);
+	put(&gmu, "ao_host_interrupt_mask", GMU_AO_HOST_INTERRUPT_MASK, 0xffffffff);
+	put(&gmu, "gmu2host_intr_clr", GMU_GMU2HOST_INTR_CLR, 0xffffffff);
+	put(&gmu, "gmu2host_intr_mask", GMU_GMU2HOST_INTR_MASK, 0xffffffff);
+	for (unsigned i = 0; i < sizeof(registers) / sizeof(registers[0]); i++) {
+		put(&gmu, registers[i].name, registers[i].offset, registers[i].value);
+	}
+	put(&gmu, "hfi_sfr_addr", GMU_HFI_SFR_ADDR, GMU_CHIP);
+	set(&gmu, "rpmh_ctrl", GMU_RPMH_CTRL, GMU_RPMH_CTRL_ALL);
+
+	for (unsigned i = 0; i < sizeof(registers) / sizeof(registers[0]); i++) {
+		/* (the processor is in reset, so even the result and response registers, which the firmware writes when it runs, read back as written) */
+		if ((get(&gmu, registers[i].name, registers[i].offset) & registers[i].mask) != (registers[i].value & registers[i].mask)) {
+			wrong++;
+		}
+	}
+	if (get(&gmu, "hfi_sfr_addr", GMU_HFI_SFR_ADDR) != GMU_CHIP) {
+		wrong++;
+	}
+	if ((get(&gmu, "rpmh_ctrl", GMU_RPMH_CTRL) & GMU_RPMH_CTRL_ALL) != GMU_RPMH_CTRL_ALL) {
+		wrong++;
+	}
+	get(&gmu, "ao_host_interrupt_mask", GMU_AO_HOST_INTERRUPT_MASK);
+	get(&gmu, "gmu2host_intr_mask", GMU_GMU2HOST_INTR_MASK);
+	get(&gmu, "cm3_sysreset", GMU_CM3_SYSRESET);
+	if (wrong) {
+		printf("adreno: %u: %u of the start registers do not read back as written\n", step, wrong);
+		return false;
+	}
+	printf("adreno: %u: THE LEGACY GMU IS SET UP FOR ITS START: %u registers and the message table written, read back; its "
+	    "processor is still in reset\n", step, (unsigned)(sizeof(registers) / sizeof(registers[0])) + 6);     /* (+ the four interrupt registers, the SFR address and the RPMh control) */
+
+	/* G7f: THE FIRST RUN of the legacy GMU's processor (spec 044): the one new action */
+	announce("let the legacy GMU's processor go: reset 1, response 0, reset 0; then wait for its firmware to say it has "
+	    "started (0xbabeface); then ask for its message queues. Interrupts masked, the 3D core off");
+	gmu_runs = true;                /* (before the release: the stop paths then always reset it) */
+	put(&gmu, "cm3_sysreset", GMU_CM3_SYSRESET, 1);
+	put(&gmu, "pwr_col_cp_resp", GMU_PWR_COL_CP_RESP, 0);
+	put(&gmu, "cm3_sysreset", GMU_CM3_SYSRESET, 0);
+	for (int i = 0; i < 5000 && result != 0xbabeface; i++) {
+		sleep_us(100);
+		result = rdw(&gmu, GMU_CM3_FW_INIT_RESULT);
+	}
+	get(&gmu, "cm3_fw_init_result", GMU_CM3_FW_INIT_RESULT);
+	get(&gmu, "ao_host_interrupt_status", GMU_AO_HOST_INTERRUPT_STATUS);
+	get(&gmu, "rpmh_power_state", GMU_RPMH_POWER_STATE);
+	get(&gmu, "sptprac_pwr_clk_status", GMU_SPTPRAC_PWR_CLK_STATUS);
+	get(&gmu, "ao_gpu_cx_busy_status", GMU_AO_GPU_CX_BUSY_STATUS);
+	get(&gmu, "general_7", GMU_GENERAL_7);
+	get(&gpucc, "gx_gdscr", GPUCC_GX_GDSCR);
+	if (result != 0xbabeface) {
+		space_faulted(&gmu_space);
+		get(&smmu, "sgfsr", SMMU_SGFSR);
+		printf("adreno: %u: THE LEGACY GMU'S FIRMWARE DOES NOT START (result %#x)\n", step, result);
+		return false;
+	}
+	printf("adreno: %u: THE LEGACY GMU'S FIRMWARE RUNS (cm3_fw_init_result 0xbabeface)\n", step);
+	if (adreno_gx && !gmu_boot_oob_legacy()) {      /* (G8d: only with adreno_gx=1) */
+		return false;
+	}
+	put(&gmu, "hfi_ctrl_init", GMU_HFI_CTRL_INIT, 1);
+	if (!wait_for(&gmu, GMU_HFI_CTRL_STATUS, 1, 1, 500)) {
+		get(&gmu, "hfi_ctrl_status", GMU_HFI_CTRL_STATUS);
+		get(&gmu, "cm3_fw_init_result", GMU_CM3_FW_INIT_RESULT);
+		space_faulted(&gmu_space);
+		printf("adreno: %u: the GMU does not start its message queues\n", step);
+		return false;
+	}
+	get(&gmu, "hfi_ctrl_status", GMU_HFI_CTRL_STATUS);
+	get(&gmu, "hfi_version_info", GMU_HFI_VERSION_INFO);
+	get(&gpucc, "gx_gdscr", GPUCC_GX_GDSCR);
+	get(&smmu, "sgfsr", SMMU_SGFSR);
+	printf("adreno: %u: THE LEGACY GMU'S MESSAGE QUEUES ARE UP\n", step);
+	return !space_faulted(&gmu_space);
+}
+
 static bool
 step_gmu_queues(void)
 {
 	static const uint32_t program[5] = { 0xeaaae5a0, 0xe1a1ebab, 0xa2e0a581, 0xecac82e2, 0x0020edad };
 
+	if (GEN1) {
+		return gmu_start_legacy();      /* (G7e: the legacy GMU's step 16: everything set up for its start, but the processor is not released yet) */
+	}
 	if (!cx_ready() || !gmu_runs) {
 		return false;
 	}
@@ -2052,6 +2707,7 @@ programmed:
  */
 #define HFI_BW_TABLE            3
 #define HFI_PERF_TABLE          4
+#define HFI_TEST                5               /* the legacy GMU's: no more messages until the next boot (a6xx_hfi.h) */
 #define HFI_START               10
 #define HFI_CORE_FW_START       14
 #define HFI_GX_BW_PERF_VOTE     30
@@ -2073,8 +2729,16 @@ struct hfi_bw_table {
 	uint32_t header, levels, cnoc_commands, ddr_commands, cnoc_wait, ddr_wait;
 	uint32_t cnoc_address[6], cnoc_data[2][6], ddr_address[8], ddr_data[16][8];
 };
+/* the legacy GMU's table of speeds (a6xx_hfi.h a6xx_hfi_msg_perf_table_v1): two words a level, 43 in all */
+struct hfi_perf_table_v1 {
+	uint32_t header, gpu_levels, gmu_levels;
+	struct {
+		uint32_t vote, khz;
+	} gpu[16], gmu[4];
+};
 
 static uint32_t hfi_number;
+static uint32_t hfi_info_seen;          /* every gmu2host_intr_info value hfi_send() polled, OR-ed (spec 045, G8a) */
 static bool post_mortem_done;
 
 /* Everything waiting in a queue of the GMU's; true if the answer to the message numbered `number` was among it. */
@@ -2082,7 +2746,7 @@ static bool
 hfi_receive(unsigned which, uint32_t number, uint32_t *verdict)
 {
 	volatile struct hfi_queue *queue = &hfi->queue[which];
-	volatile uint32_t *data = (volatile uint32_t *)((vm_offset_t)hfi + HFI_QUEUE_AT(which));
+	volatile uint32_t *data = (volatile uint32_t *)((vm_offset_t)hfi + HFI_QUEUE_OFFSET(which));
 	bool answered = false;
 
 	/*
@@ -2105,11 +2769,14 @@ hfi_receive(unsigned which, uint32_t number, uint32_t *verdict)
 			}
 			at = (at + 1) % HFI_QUEUE_WORDS;
 		}
-		queue->read = (at + 3) / 4 * 4 % HFI_QUEUE_WORDS;
-		if ((message[0] >> 16 & 0xf) == HFI_ANSWER && message[1] >> 20 == number) {
+		queue->read = GEN1 ? at : (at + 3) / 4 * 4 % HFI_QUEUE_WORDS;      /* (the legacy GMU's messages are not rounded to four words) */
+		if ((message[0] >> 16 & 0xf) == (GEN1 ? 2u : HFI_ANSWER) && message[1] >> 20 == number) {
 			/* (fewer than three words hold no verdict: the 0 in its place would be ours, not the GMU's yes) */
 			*verdict = words >= 3 ? message[2] : ~0u;
 			answered = true;
+			if (GEN1) {
+				printf("adreno: %u: the answer (%u words): %#x %#x %#x, then %#x %#x %#x %#x\n", step, words, message[0], message[1], message[2], message[3], message[4], message[5], message[6]);
+			}
 		} else {
 			if ((message[0] & 0xff) == HFI_ERROR) {         /* vendor's adreno_a6xx_receive_err_req */
 				/* (the GMU's bytes, not text of ours: what is not printable goes into the log as '?') */
@@ -2200,7 +2867,7 @@ static bool
 hfi_send(const char *what, uint32_t id, uint32_t *message, uint32_t words)
 {
 	volatile struct hfi_queue *queue = &hfi->queue[0];
-	volatile uint32_t *data = (volatile uint32_t *)((vm_offset_t)hfi + HFI_QUEUE_AT(0));
+	volatile uint32_t *data = (volatile uint32_t *)((vm_offset_t)hfi + HFI_QUEUE_OFFSET(0));
 	uint32_t at = queue->write % HFI_QUEUE_WORDS, number = ++hfi_number & 0xfff, verdict = 0, waiting = 0;
 	bool answered = false;
 
@@ -2208,7 +2875,7 @@ hfi_send(const char *what, uint32_t id, uint32_t *message, uint32_t words)
 	printf("adreno: %u: about to send the GMU %s: message %u, %u words, number %u\n", step, what, id, words, number);
 	snprintf(last_write, sizeof(last_write), "step %u sent the GMU message %u (%s)", step, id, what);
 	hold(true);
-	for (uint32_t i = 0; i < (words + 3) / 4 * 4; i++) {
+	for (uint32_t i = 0; i < (GEN1 ? words : (words + 3) / 4 * 4); i++) {       /* (the legacy GMU's queue is not padded) */
 		data[at] = i < words ? message[i] : 0xfafafafa;
 		at = (at + 1) % HFI_QUEUE_WORDS;
 	}
@@ -2218,15 +2885,20 @@ hfi_send(const char *what, uint32_t id, uint32_t *message, uint32_t words)
 	for (int i = 0; i < 10000 && !answered; i++) {
 		sleep_us(100);
 		waiting = rd(gmu.base + GMU_GMU2HOST_INTR_INFO);
+		hfi_info_seen |= waiting;
 		if (waiting & 1) {
 			wr(gmu.base + GMU_GMU2HOST_INTR_CLR, 1);
+		}
+		if ((waiting & 1) || GEN1) {            /* (the legacy GMU's interrupts are masked: its queue is looked at every time) */
 			answered = hfi_receive(1, number, &verdict);
 		}
-		if (rd(gmu.base + GMU_CM3_FW_INIT_RESULT) & GMU_FAILED) {
+		if (!GEN1 && (rd(gmu.base + GMU_CM3_FW_INIT_RESULT) & GMU_FAILED)) {    /* (0xbabeface is the legacy GMU's "started") */
 			break;
 		}
 	}
-	hfi_receive(2, ~0u, &waiting);
+	if (!GEN1) {
+		hfi_receive(2, ~0u, &waiting);
+	}
 	if (!answered || verdict != 0) {
 		printf("adreno: %u: the GMU %s (%#x) to %s; fw_init_result %#x, gmu2host_intr_info %#x\n", step,
 		    answered ? "says no" : "does not answer", verdict, what, rd(gmu.base + GMU_CM3_FW_INIT_RESULT),
@@ -2240,6 +2912,108 @@ hfi_send(const char *what, uint32_t id, uint32_t *message, uint32_t words)
 	}
 	printf("adreno: %u: the GMU accepts %s\n", step, what);
 	return true;
+}
+
+static bool rail_vote(uint32_t level, const uint16_t *rail, unsigned rail_levels, const uint16_t *mx,
+    unsigned mx_levels, uint32_t *vote);
+
+/*
+ * The legacy GMU's first messages (Linux a6xx_hfi_start_v1; spec 044 section 3.4, G7g): INIT (id 0: segment 0, where its
+ * debug buffer is and how big, cold boot) and FW_VERSION (id 1: the version of the protocol we speak). Nothing else, and
+ * nothing that asks for the 3D core: no boot request, no performance or bandwidth table yet.
+ */
+static bool
+hfi_start_legacy(void)
+{
+	uint32_t init[5] = { 0, 0, GMU_GEN1_DEBUG_ADDRESS, GMU_GEN1_BUFFER_SIZE, 1 };
+	uint32_t version[2] = { 0, 0x100a0000 };
+	uint32_t test[1] = { 0 };
+	static struct hfi_perf_table_v1 perf;
+	static struct hfi_bw_table bw;
+	static const uint32_t linux_bw[4] = { 0x50000, 0x5003c, 0x5000c, 0x5007c };      /* a618_build_bw_table */
+	uint16_t gfx[16], cx[16], mx[16];
+	unsigned gfx_levels = 0, cx_levels = 0, mx_levels = 0;
+
+	if (!cx_ready() || !gmu_runs || hfi == NULL) {
+		printf("adreno: %u: needs the GMU running with its message table: step 16\n", step);
+		return false;
+	}
+	announce("send the legacy GMU its first messages: INIT (its debug buffer, cold boot), FW_VERSION, then its tables: "
+	    "PERF_TABLE v1 (speeds and votes), BW_TABLE (the A618's one level) and TEST; nothing that asks for the 3D core");
+	if (!(get(&gmu, "hfi_ctrl_status", GMU_HFI_CTRL_STATUS) & 1)) {
+		printf("adreno: %u: the GMU's message queues are not up\n", step);
+		return false;
+	}
+	get(&gpucc, "gx_gdscr", GPUCC_GX_GDSCR);
+	get(&gmu, "boot_slumber_option (mailbox, at rest)", GMU_BOOT_SLUMBER_OPTION);
+	get(&gmu, "gx_vote_idx (mailbox, at rest)", GMU_GX_VOTE_IDX);
+	get(&gmu, "mx_vote_idx (mailbox, at rest)", GMU_MX_VOTE_IDX);
+	get(&gmu, "ao_gpu_cx_busy_status", GMU_AO_GPU_CX_BUSY_STATUS);
+	get(&gmu, "ao_gpu_cx_busy_status2", GMU_AO_GPU_CX_BUSY_STATUS2);
+	get(&gmu, "ao_gpu_cx_busy_mask", GMU_AO_GPU_CX_BUSY_MASK);
+	if (!hfi_send("INIT", 0, init, 5) || !hfi_send("FW_VERSION", 1, version, 2)) {
+		return false;
+	}
+
+	/* G8a: the tables (Linux a6xx_hfi_send_perf_table_v1, a618_build_bw_table, a6xx_hfi_send_test; spec 045 section 3.2) */
+	if (gpu_profile->speed_count > 16 || !rpmh_resource("gfx.lvl", gfx, &gfx_levels) ||
+	    !rpmh_resource("cx.lvl", cx, &cx_levels) || !rpmh_resource("mx.lvl", mx, &mx_levels)) {
+		printf("adreno: %u: RPMh's list lacks one of the rails, or too many speeds\n", step);
+		return false;
+	}
+	perf.gpu_levels = gpu_profile->speed_count;     /* (speeds[0] is "off", as Linux's table) */
+	for (unsigned i = 0; i < perf.gpu_levels; i++) {
+		perf.gpu[i].khz = gpu_profile->speeds[i].khz;
+		if (!rail_vote(gpu_profile->speeds[i].level, gfx, gfx_levels, mx, mx_levels, &perf.gpu[i].vote)) {
+			printf("adreno: %u: RPMh has no level %u for the 3D core's rail\n", step, gpu_profile->speeds[i].level);
+			return false;
+		}
+	}
+	perf.gmu_levels = 2;
+	perf.gmu[0].khz = 0;
+	perf.gmu[1].khz = 200000;
+	if (!rail_vote(0, cx, cx_levels, mx, mx_levels, &perf.gmu[0].vote) ||
+	    !rail_vote(48, cx, cx_levels, mx, mx_levels, &perf.gmu[1].vote)) {
+		return false;
+	}
+	printf("adreno: %u: votes (v1): 3D core %#x %#x %#x %#x (%u levels), GMU %#x %#x\n", step, perf.gpu[0].vote,
+	    perf.gpu[1].vote, perf.gpu[2].vote, perf.gpu[3].vote, perf.gpu_levels, perf.gmu[0].vote, perf.gmu[1].vote);
+	bw.levels = 1;
+	bw.ddr_commands = 3;
+	bw.ddr_wait = 1;
+	bw.ddr_address[0] = rpmh_resource("MC0", NULL, NULL);
+	bw.ddr_address[1] = rpmh_resource("SH0", NULL, NULL);
+	bw.ddr_address[2] = rpmh_resource("ACV", NULL, NULL);
+	bw.ddr_data[0][0] = bw.ddr_data[0][1] = bw.ddr_data[0][2] = 0x40000000;
+	bw.cnoc_commands = 1;
+	bw.cnoc_wait = 1;
+	bw.cnoc_address[0] = rpmh_resource("SN12", NULL, NULL);
+	bw.cnoc_data[0][0] = 0x40000000;
+	bw.cnoc_data[1][0] = 0x60000001;
+	printf("adreno: %u: RPMh's bus resources: MC0 %#x, SH0 %#x, ACV %#x, SN12 %#x (Linux's A618 table: 0x50000, 0x5003c, "
+	    "0x5000c, 0x5007c)\n", step, bw.ddr_address[0], bw.ddr_address[1], bw.ddr_address[2], bw.cnoc_address[0]);
+	if (bw.ddr_address[0] != linux_bw[0] || bw.ddr_address[1] != linux_bw[1] || bw.ddr_address[2] != linux_bw[2] ||
+	    bw.cnoc_address[0] != linux_bw[3]) {
+		printf("adreno: %u: the bus resources are not Linux's A618 ones: not sending the table\n", step);
+		return false;
+	}
+	if (!hfi_send("the table of speeds (v1)", HFI_PERF_TABLE, &perf.header, sizeof(perf) / 4) ||
+	    !hfi_send("the table of bus votes (one level)", HFI_BW_TABLE, &bw.header, sizeof(bw) / 4) ||
+	    !hfi_send("TEST", HFI_TEST, test, 1)) {
+		return false;
+	}
+	get(&gmu, "boot_slumber_option (mailbox, after the tables)", GMU_BOOT_SLUMBER_OPTION);
+	get(&gmu, "gx_vote_idx (mailbox, after the tables)", GMU_GX_VOTE_IDX);
+	get(&gmu, "mx_vote_idx (mailbox, after the tables)", GMU_MX_VOTE_IDX);
+	get(&gmu, "ao_gpu_cx_busy_status", GMU_AO_GPU_CX_BUSY_STATUS);
+	get(&gpucc, "gx_gdscr", GPUCC_GX_GDSCR);
+	get(&gmu, "sptprac_pwr_clk_status", GMU_SPTPRAC_PWR_CLK_STATUS);
+	get(&smmu, "sgfsr", SMMU_SGFSR);
+	printf("adreno: %u: gmu2host_intr_info bits seen while its interrupts are masked: %#x (%s)\n", step, hfi_info_seen,
+	    (hfi_info_seen & 1) ? "bit 0 seen: it shows raw status" : "bit 0 never seen: it may show masked status");
+	printf("adreno: %u: THE LEGACY GMU ANSWERS ITS FIRST MESSAGES: INIT, FW_VERSION, PERF_TABLE v1, BW_TABLE and TEST "
+	    "accepted; the 3D core not asked for\n", step);
+	return !space_faulted(&gmu_space);
 }
 
 /*
@@ -2293,6 +3067,9 @@ step_core_power(void)
 	uint16_t gfx[16], cx[16], mx[16];
 	unsigned gfx_levels, cx_levels, mx_levels;
 
+	if (GEN1) {
+		return hfi_start_legacy();      /* (G7g: the legacy GMU's step 17: its first messages; the 3D core's power is G8) */
+	}
 	if (gpu_profile == NULL) {
 		return false;           /* (the driver does not start without one: hakios_adreno_init) */
 	}
@@ -2560,6 +3337,111 @@ put64(struct block *b, const char *name, uint32_t offset, uint64_t value)
 	put(b, name, offset + 4, (uint32_t)(value >> 32));
 }
 
+extern boolean_t pmap_valid_page(ppnum_t pn);   /* osfmk/arm/pmap/pmap.h */
+
+/*
+ * The 3D core's memory and its SMMU context on a legacy GMU (spec 045 section 3.4, G8c): the ring, the microcode (a copy of
+ * the file after its first word, read-only for the core) and a scratch page, in the GPU's address space; SMMU context 0
+ * and stream 0 (mask 0) sent through them, as G7c did for the GMU's context 1. Nothing here powers the 3D core or asks
+ * it anything. Also: the memory TrustZone will load the zap shader to (board data zap-memory) is only LOOKED AT: no
+ * access to it, and whether XNU manages its page is printed.
+ */
+static bool
+core_space_legacy(void)
+{
+	const uint8_t *microcode;
+	uint64_t size = 0, zap = gpu_profile->zap_memory;
+
+	if (!cx_ready()) {
+		return false;
+	}
+	if (zap == 0) {
+		printf("adreno: %u: the board data has no zap-memory\n", step);
+	} else {
+		/* (a page of this kernel is 16 KB, the region only 4 KB aligned: the pages that hold it, whole) */
+		uint64_t first = zap & ~(uint64_t)(PAGE_SIZE - 1), last = (zap + 0x2000 - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+		bool managed = false;
+
+		for (uint64_t page = first; page <= last; page += PAGE_SIZE) {
+			managed |= pmap_valid_page((ppnum_t)(page >> PAGE_SHIFT)) != 0;
+		}
+		printf("adreno: %u: the zap shader's memory %#llx..%#llx is in %#llx..%#llx of pages of this kernel: %s\n", step, zap,
+		    zap + 0x1fff, first, last + PAGE_SIZE - 1, managed ? "XNU MANAGES THEM: TrustZone must not be given them"
+		    : "XNU does not manage them (outside its memory): it can be given to TrustZone");
+	}
+	announce("make the 3D core's memory: its ring, its microcode (fw-gpu/a630_sqe.fw), a page to try writing to; then give the "
+	    "SMMU's context 0 these tables and send the 3D core's requests (stream 0, mask 0) through it");
+	microcode = image_file(gpu_profile->firmware_directory, FW_SQE, &size);
+	if (microcode == NULL || size < 8 || size > 0x40000 ||
+	    !block_new(&core_space, &core_ring, CORE_RING_ADDRESS, CORE_RING_SIZE, PTE_CORE) ||
+	    !block_new(&core_space, &core_sqe, CORE_SQE_ADDRESS, (uint32_t)size - 4, PTE_CORE | PTE_READ_ONLY) ||
+	    !block_new(&core_space, &core_scratch, CORE_SCRATCH_ADDRESS, 4096, PTE_CORE)) {
+		return false;
+	}
+	memcpy((void *)core_sqe.memory, microcode + 4, size - 4);       /* the file's first word is not microcode */
+	to_memory(core_sqe.memory, core_sqe.size);
+	if (!smmu_layout()) {
+		return false;
+	}
+	core_space_is_on = true;        /* whatever of it has been written by the time something fails is taken back */
+	if (!space_on(&core_space, CORE_MATCH, CORE_STREAM)) {
+		return false;
+	}
+	get(&smmu, "sgfsr", SMMU_SGFSR);
+	if (space_faulted(&core_space)) {
+		return false;
+	}
+	printf("adreno: %u: THE 3D CORE'S SMMU CONTEXT IS SET UP: ring %#x, microcode %#x (%llu bytes), scratch %#x, stream 0 through "
+	    "context 0; nothing runs\n", step, CORE_RING_ADDRESS, CORE_SQE_ADDRESS, size - 4, CORE_SCRATCH_ADDRESS);
+	return true;
+}
+
+/*
+ * THE FIRST ACCESS TO THE 3D CORE'S REGISTERS (spec 045 section 3.3, G8f), only when the GMU has been asked for its power
+ * (adreno_gx=1) and the switch says it has it: the GMU is asked to keep the core on for us (GPU_SET, the OOB of the 3D core:
+ * request bit 16, answer bit 24; released with bit 24 at the stop), then four registers are read one by one, watched, and
+ * the bus interface's halts are written to 0 and read back (as Linux's hw_init does first). Nothing is written to the core
+ * but those two halt registers; no microcode, no ring, no zap shader.
+ */
+static bool
+gpu_set_legacy(void)
+{
+	uint32_t info = 0;
+
+	if (!gx_booted || !(get(&gpucc, "gx_gdscr", GPUCC_GX_GDSCR) & GDSC_POWER_ON)) {
+		printf("adreno: %u: the 3D core has no power (adreno_gx=1 asks the GMU for it): its registers are not read\n", step);
+		return true;
+	}
+	announce("G8f, THE FIRST ACCESS TO THE 3D CORE'S REGISTERS: ask the GMU to keep the core on for us (GPU_SET: request bit "
+	    "16, answer bit 24), then read four of its registers one by one");
+	core_is_on = true;      /* (before the request: the stop then releases it, with bit 24) */
+	put(&gmu, "host2gmu_intr_set (GPU_SET)", GMU_HOST2GMU_INTR_SET, 1u << 16);
+	for (int i = 0; i < 1000 && !(info & (1u << 24)); i++) {
+		sleep_us(100);
+		info = rdw(&gmu, GMU_GMU2HOST_INTR_INFO);
+	}
+	if (!(info & (1u << 24))) {
+		printf("adreno: %u: gmu2host_intr_info %#x: NO ANSWER to GPU_SET within 100 ms: the 3D core's registers are not read\n",
+		    step, info);
+		return false;
+	}
+	put(&gmu, "gmu2host_intr_clr", GMU_GMU2HOST_INTR_CLR, 1u << 24);
+	printf("adreno: %u: THE GMU ANSWERED GPU_SET (gmu2host_intr_info %#x)\n", step, info);
+	get(&gpucc, "gx_gdscr", GPUCC_GX_GDSCR);
+	get(&gpu, "rbbm_status (the first read of the 3D core's registers)", RBBM_STATUS);
+	get(&gpu, "rbbm_int_0_status", RBBM_INT_0_STATUS);
+	get(&gpu, "rbbm_clock_cntl", RBBM_CLOCK_CNTL);
+	get(&gpu, "cp_rb_base", CP_RB_BASE);
+	put(&gbif, "halt", GBIF_HALT, 0);
+	put(&gpu, "rbbm_gbif_halt", RBBM_GBIF_HALT, 0);
+	get(&gbif, "halt", GBIF_HALT);
+	get(&gpu, "rbbm_gbif_halt", RBBM_GBIF_HALT);
+	get(&gpu, "rbbm_gbif_halt_ack", RBBM_GBIF_HALT_ACK);
+	get(&smmu, "sgfsr", SMMU_SGFSR);
+	printf("adreno: %u: THE 3D CORE HAS POWER AND ANSWERS: its registers read; nothing runs\n", step);
+	return !space_faulted(&core_space);
+}
+
 static bool
 step_core_space(void)
 {
@@ -2568,6 +3450,12 @@ step_core_space(void)
 	uint32_t stream1 = 1, private = 0;
 	uint64_t kernels;
 
+	if (GEN1) {
+		/* (G8b: the first look at the bus interface, for a core without power; G8c: the memory and the SMMU context; G8f: with power: GPU_SET and the first reads) */
+		bool powered = gx_booted && (rdw(&gpucc, GPUCC_GX_GDSCR) & GDSC_POWER_ON);
+
+		return (powered || gbif_probe_legacy()) && core_space_legacy() && gpu_set_legacy();
+	}
 	if (!cx_ready() || !core_is_on) {
 		return false;
 	}
@@ -2583,7 +3471,7 @@ step_core_space(void)
 		printf("adreno: gpu_private=1: the ring and the fences are the core's privileged accesses' alone\n");
 	}
 	announce("make the 3D core's memory: its ring, its microcode (fw/a660_sqe.fw), a page to try writing to");
-	microcode = image_file(gpu_profile ? gpu_profile->firmware_directory : "fw", "a660_sqe.fw", &size);
+	microcode = image_file(gpu_profile ? gpu_profile->firmware_directory : "fw", FW_SQE, &size);
 	if (microcode == NULL || size < 8 || size > 0x40000 ||
 	    !block_new(&core_space, &core_ring, CORE_RING_ADDRESS, CORE_RING_SIZE, kernels) ||
 	    !block_new(&core_space, &core_sqe, CORE_SQE_ADDRESS, (uint32_t)size - 4, PTE_CORE | PTE_READ_ONLY) ||
@@ -2652,6 +3540,94 @@ zap_unload(void)
 	       answer == 0;
 }
 
+/*
+ * THE ZAP SHADER ON A LEGACY GMU (spec 045 section 3.5, G8h): TrustZone takes the board's zap-memory (physical memory, locked
+ * to it from the moment it has authenticated the image) and the 3D core, still in its secure mode, is let out of it by the
+ * shader. Only with adreno_zap=1. The sequence is Linux's (mdt_loader.c, adreno_gpu.c zap_shader_load_mdt) in the vendor's
+ * place (before the command processor starts): give up whatever an earlier kernel left; hand over the header (as G6); tell
+ * TrustZone where the image goes (PAS_MEM_SETUP: the region and 0x1000); only when that has returned 0 map the region and
+ * put the image there (the segment file, zero filled to 0x1000); authenticate and run it. Nothing of the image is printed.
+ * Once the shader is loaded the memory is TrustZone's: it is not read or written again. zap_is_loaded is set as soon as
+ * MEM_SETUP has said yes, so that every stop gives it back (before the 3D core loses its power) even if a later call failed.
+ */
+static bool
+zap_load_legacy(void)
+{
+	char segment_name[40];
+	const uint8_t *segment;
+	volatile uint8_t *memory;
+	uint64_t size = 0, header = 0, answer = ~0ull, zap = gpu_profile->zap_memory;
+	size_t length;
+
+	if (!adreno_zap) {
+		printf("adreno: %u: the zap shader is not loaded (adreno_zap=1 asks for it)\n", step);
+		return true;
+	}
+	if (adreno_zap == 2) {
+		/* (experiment: ONLY the call that hung at the first attempt, with the 3D core without power: does it return?) */
+		announce("EXPERIMENT adreno_zap=2: only PAS_SHUTDOWN for the GPU's image, the 3D core without power");
+		get(&gpucc, "gx_gdscr", GPUCC_GX_GDSCR);
+		printf("adreno: %u: %s\n", step, zap_unload() ? "THE CALL RETURNED: TrustZone has given up what it had (it says so with none, too)" :
+		    "THE CALL RETURNED WITH AN ERROR");
+		return true;
+	}
+	if (!cx_ready() || !core_is_on || zap == 0) {
+		printf("adreno: %u: needs the 3D core powered and held (adreno_gx=1, step 18) and the board's zap-memory\n", step);
+		return false;
+	}
+	/* the segment's file: the .mdt's name with .b02 (the one loadable segment, spec 045 3.5) */
+	length = strlen(FW_ZAP_MDT);
+	if (length < 5 || length + 1 > sizeof(segment_name) || strcmp(FW_ZAP_MDT + length - 4, ".mdt") != 0) {
+		printf("adreno: %u: the zap shader's header is not a .mdt file\n", step);
+		return false;
+	}
+	memcpy(segment_name, FW_ZAP_MDT, length - 4);
+	memcpy(segment_name + length - 4, ".b02", 5);
+	segment = image_file(gpu_profile->firmware_directory, segment_name, &size);
+	if (segment == NULL || size == 0 || size > 0x1000) {
+		return false;
+	}
+	announce("ask TrustZone to give up a zap shader that a kernel before this one may have left");
+	printf("adreno: %u: %s\n", step, zap_unload() ? "TrustZone has given up what it had (it says so with none, too)" :
+	    "TRUSTZONE DOES NOT GIVE IT UP: the next answers tell whether it keeps one");
+	announce("hand the zap shader's header to TrustZone, tell it where the image goes, put the image there, and ask "
+	    "TrustZone to authenticate and run it");
+	if (!zap_header(&header)) {
+		return false;
+	}
+	if (scm("to take the zap shader's signature", SCM_64 | SCM_SIP | SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, PAS_GPU,
+	    header, 0, &answer) != 0 || answer != 0) {
+		printf("adreno: %u: TrustZone does not take the signature (%#llx)\n", step, answer);
+		return false;
+	}
+	if (scm("where the image will be", SCM_64 | SCM_SIP | SCM_PAS_MEM_SETUP, SCM_THREE_VALUES, PAS_GPU, zap, 0x1000, &answer) != 0 ||
+	    answer != 0) {
+		printf("adreno: %u: TrustZone does not take the place %#llx (%#llx); nothing was written there\n", step, zap, answer);
+		return false;
+	}
+	zap_is_loaded = true;           /* (every stop now gives it back, whatever follows) */
+	printf("adreno: %u: TrustZone has taken the place %#llx..%#llx\n", step, zap, zap + 0xfff);
+	memory = (volatile uint8_t *)ml_io_map_wcomb(zap, 0x1000);      /* (looked at only now: TrustZone has just said it is not its own) */
+	if (memory == NULL) {
+		printf("adreno: %u: the place cannot be mapped\n", step);
+		return false;
+	}
+	printf("adreno: %u: about to write %llu bytes at %#llx\n", step, size, zap);
+	snprintf(last_write, sizeof(last_write), "step %u wrote the zap shader into memory at %#llx", step, zap);
+	hold(true);
+	for (uint64_t i = 0; i < 0x1000; i++) {
+		memory[i] = i < size ? segment[i] : 0;
+	}
+	hakios_barrier();
+	if (scm("to authenticate the zap shader and run it", SCM_64 | SCM_SIP | SCM_PAS_AUTH_AND_RESET, SCM_ONE_VALUE, PAS_GPU, 0, 0,
+	    &answer) != 0 || answer != 0) {
+		printf("adreno: %u: TrustZone does not authenticate the zap shader (%#llx)\n", step, answer);
+		return false;
+	}
+	printf("adreno: %u: TRUSTZONE HAS AUTHENTICATED AND STARTED THE ZAP SHADER\n", step);
+	return true;
+}
+
 static bool
 step_zap_load(void)
 {
@@ -2659,6 +3635,10 @@ step_zap_load(void)
 	volatile uint8_t *memory;
 	uint64_t size = 0, header = 0, answer = ~0ull;
 
+	if (GEN1) {
+		/* (this code is the A660 family's, with the other phone's memory: a legacy GMU has its own, spec 045 G8h) */
+		return zap_load_legacy();
+	}
 	if (!cx_ready() || !core_is_on) {
 		return false;
 	}
@@ -2720,6 +3700,94 @@ step_zap_load(void)
 
 /* ---- step 20: the 3D core's registers, its command processor started, its first command ------------------- */
 
+/*
+ * THE FIRST WRITES TO THE 3D CORE, and its command processor started (spec 045 section 3.6, G8g): Linux's hw_init for an
+ * A618 (a6xx_gpu.c; the A660 list of step_core_start is not it: the memory bus QoS, the ROQ thresholds, the primitive FIFO,
+ * the LPAC FIFO, the chicken register, APRIV and the Mesa ECO value are left out or changed), the microcode's version
+ * checked first as Linux does (a6xx_ucode_check_version for a630_sqe.fw), then the processor started and its first
+ * command, "initialize", run. No zap shader (G8h): the core stays in its secure mode, in which Linux runs CP_ME_INIT.
+ * No clock gating, no CP protection, no UBWC: nothing here draws.
+ */
+static bool
+core_start_legacy(void)
+{
+	static const uint32_t address_modes[] = { 0x0842, 0x0c01, 0x8601, 0x8e05, 0x9e01, 0xbe05, 0xa601, 0x9601, 0x0e00, 0xae01,
+		                                  0xb601, 0xf810 };
+	const volatile uint32_t *microcode = (const volatile uint32_t *)core_sqe.memory;
+
+	if (!cx_ready() || !gx_booted || !core_is_on || !core_space_is_on) {
+		printf("adreno: %u: needs the 3D core powered and held (adreno_gx=1), and its SMMU context: steps 16 and 18\n", step);
+		return false;
+	}
+	/* (a630_sqe.fw: a patched build says so in the low nibble of its first word, else version 1.90 or later; only the verdict is printed) */
+	if (!((((microcode[0] & 0xf) == 0xa) && (microcode[2] & 0xf) >= 1) || (microcode[0] & 0xfff) >= 0x190)) {
+		printf("adreno: %u: the microcode is TOO OLD (Linux refuses it): the command processor is not started\n", step);
+		return false;
+	}
+	printf("adreno: %u: the microcode passes Linux's version check\n", step);
+	announce("G8g, THE FIRST WRITES TO THE 3D CORE: its registers as Linux's hw_init for an A618 sets them (no clock gating, no "
+	    "protection, no UBWC)");
+	put(&gbif, "halt", GBIF_HALT, 0);
+	put(&gpu, "rbbm_gbif_halt", RBBM_GBIF_HALT, 0);
+	put(&gpu, "rbbm_secvid_tsb_cntl", RBBM_SECVID_TSB_CNTL, 0);
+	put64(&gpu, "rbbm_secvid_tsb_trusted_base", RBBM_SECVID_TSB_TRUSTED_BASE, 0);
+	put(&gpu, "rbbm_secvid_tsb_trusted_size", RBBM_SECVID_TSB_TRUSTED_SIZE, 0);
+	for (unsigned i = 0; i < sizeof(address_modes) / sizeof(address_modes[0]); i++) {
+		put(&gpu, "address mode: 64 bits", GPU_WORD(address_modes[i]), 1);
+	}
+	put(&gpu, "rbbm_vbif_client_qos_cntl", GPU_WORD(0x0010), 3);
+	put(&gpu, "rbbm_perfctr_gpu_busy_masked", RBBM_PERFCTR_GPU_BUSY_MASKED, 0xffffffff);
+	put64(&gpu, "uche_write_range_max", UCHE_WRITE_RANGE_MAX, 0x0001ffffffffffc0ull);
+	put64(&gpu, "uche_trap_base", UCHE_TRAP_BASE, 0x0001fffffffff000ull);
+	put64(&gpu, "uche_write_thru_base", UCHE_WRITE_THRU_BASE, 0x0001fffffffff000ull);
+	put(&gpu, "uche_filter_cntl", UCHE_FILTER_CNTL, 0x804);
+	put(&gpu, "uche_cache_ways", UCHE_CACHE_WAYS, 0x4);
+	put(&gpu, "cp_roq_thresholds_2", CP_ROQ_THRESHOLDS_2, 0x010000c0);
+	put(&gpu, "cp_roq_thresholds_1", CP_ROQ_THRESHOLDS_1, 0x8040362c);
+	put(&gpu, "cp_mem_pool_size", CP_MEM_POOL_SIZE, 128);
+	put(&gpu, "pc_dbg_eco_cntl", PC_DBG_ECO_CNTL, gpu_profile->primitive_fifo);
+	put(&gpu, "cp_ahb_cntl", CP_AHB_CNTL, 1);
+	put(&gpu, "rbbm_perfctr_cntl", RBBM_PERFCTR_CNTL, 1);
+	put(&gpu, "rbbm_interface_hang_int_cntl", RBBM_INTERFACE_HANG_INT_CNTL, 1u << 30 | gpu_profile->hang_cycles);
+	put(&gpu, "uche_client_pf", UCHE_CLIENT_PF, 1u << 7 | 1);
+	put64(&gpu, "cp_sqe_instr_base", CP_SQE_INSTR_BASE, CORE_SQE_ADDRESS);
+	put64(&gpu, "cp_rb_base", CP_RB_BASE, CORE_RING_ADDRESS);
+	put(&gpu, "cp_rb_cntl", CP_RB_CNTL, CP_RB_CNTL_VALUE);
+	get(&gpu, "cp_sqe_instr_base", CP_SQE_INSTR_BASE);
+	get(&gpu, "cp_rb_base", CP_RB_BASE);
+	get(&gpu, "cp_rb_cntl", CP_RB_CNTL);
+	get(&gpu, "rbbm_status", RBBM_STATUS);
+
+	announce("start the 3D core's command processor");
+	core_runs = true;
+	put(&gpu, "cp_sqe_cntl", CP_SQE_CNTL, 1);
+	sleep_ms(20);
+	printf("adreno: %u: alive after it; status %#x, interrupts %#x, command processor: fault %#x, interrupts %#x, "
+	    "protection %#x, ring read up to %u\n", step, rd(gpu.base + RBBM_STATUS), rd(gpu.base + RBBM_INT_0_STATUS),
+	    rd(gpu.base + CP_HW_FAULT), rd(gpu.base + CP_INTERRUPT_STATUS), rd(gpu.base + CP_PROTECT_STATUS),
+	    rd(gpu.base + CP_RB_RPTR));
+	get(&smmu, "sgfsr", SMMU_SGFSR);
+	if (space_faulted(&core_space)) {
+		return false;
+	}
+
+	announce("give the 3D core its first command, \"initialize\"");
+	ring_command(CP_ME_INIT, 8);            /* a6xx_cp_init */
+	ring(0x0000002f);
+	ring(0x00000003);                       /* several hardware contexts */
+	ring(0x20000000);                       /* error detection */
+	ring(0);
+	ring(0);
+	ring(0);
+	ring(0);
+	ring(0);
+	if (!ring_run("initialize its command processor")) {
+		return false;
+	}
+	printf("adreno: %u: THE 3D CORE TAKES COMMANDS\n", step);
+	return true;
+}
+
 static bool
 step_core_start(void)
 {
@@ -2727,6 +3795,9 @@ step_core_start(void)
 		                                  0xb601, 0xf810 };
 	uint32_t blind = 0;
 
+	if (GEN1) {
+		return core_start_legacy();     /* (G8g) */
+	}
 	if (!cx_ready() || !core_is_on || !core_space_is_on) {
 		return false;
 	}
@@ -3026,7 +4097,7 @@ stale_stop(void)
 	 * or failed in it, leaves CX on with them off -- and a register of a block whose clock is off hangs the bus. Then CX
 	 * alone is switched off: a GMU without its clock does not run anyway.)
 	 */
-	if (!gpucc_running(GPUCC_CX_GMU_CBCR) || !gpucc_running(GPUCC_HUB_AON_CBCR) || !ahb_running()) {
+	if (!gpucc_running(GPUCC_CX_GMU_CBCR) || (!GEN1 && !gpucc_running(GPUCC_HUB_AON_CBCR)) || !ahb_running()) {      /* (the A618 has no hub clock) */
 		printf("adreno: %u: the GMU's clocks are off: the GMU, the RSCC and the SMMU are not touched, CX alone switched off\n",
 		    step);
 		put(&gpucc, "cx_gdscr", GPUCC_CX_GDSCR, rd(gpucc.base + GPUCC_CX_GDSCR) | GDSC_SW_COLLAPSE);
@@ -3038,9 +4109,20 @@ stale_stop(void)
 	}
 	need(&gmu);
 	need(&rscc);
+	need(&pdc);             /* (rdw() below reads it without mapping it first) */
 	put(&gmu, "cm3_sysreset", GMU_CM3_SYSRESET, 1);
+	if (GEN1 && (rdw(&gpucc, GPUCC_GX_GDSCR) & GDSC_POWER_ON)) {
+		/* (a 3D core left with power by a kernel that was asked to boot it: its bus interface halted before its rail goes) */
+		need(&gpu);
+		need(&gbif);
+		printf("adreno: %u: THE 3D CORE HAS POWER (left by an earlier kernel): its bus interface halted: %s\n", step,
+		    core_bus_halt(true) ? "acknowledged" : "NOT ACKNOWLEDGED");
+	}
 	gx_off();
-	if (rd(rscc.base + RSCC_SEQ_MEM_0_DRV0) == 0xeaaae5a0 && !(rd(rscc.base + RSCC_RSC_STATUS0_DRV0) & RSCC_ASLEEP)) {
+	/* (on the legacy GMU only if its PDC has been programmed, spec 044 G7d: else nothing may hand the RSC to the sequencer) */
+	bool pdc_ready = !GEN1 || rdw(&pdc, PDC_GPU_ENABLE) == 0x80000001;
+
+	if (pdc_ready && rd(rscc.base + RSCC_SEQ_MEM_0_DRV0) == RSCC_PROGRAM_0 && !(rd(rscc.base + RSCC_RSC_STATUS0_DRV0) & RSCC_ASLEEP)) {
 		put(&gmu, "rscc_control_req", GMU_RSCC_CONTROL_REQ, 1);
 		wait_for(&rscc, RSCC_RSC_STATUS0_DRV0, RSCC_ASLEEP, RSCC_ASLEEP, 100);
 		get(&rscc, "rsc_status0_drv0", RSCC_RSC_STATUS0_DRV0);
@@ -3100,6 +4182,49 @@ core_bus_halt(bool for_good)
 	return acknowledged;
 }
 
+/*
+ * The first access to the 3D core's block on this phone, and the least that can be done in it: the bus interface (GBIF,
+ * the 3D block + 0x3c00 words) is read and put through the halt handshake with the 3D core OFF (spec 045, G8b). Whether
+ * it answers with GX off is not known: if it does not, the watchdog names it. `halt` is written back to 0 whatever came.
+ */
+static bool
+gbif_probe_legacy(void)
+{
+	bool first, second;
+	uint32_t ack;
+
+	if (!cx_ready()) {
+		return false;
+	}
+	announce("first access to the 3D core's block: read its bus interface (GBIF), halt its client and arbiter, wait for the "
+	    "acknowledgements, release; the 3D core is off");
+	if (get(&gpucc, "gx_gdscr", GPUCC_GX_GDSCR) & GDSC_POWER_ON) {
+		printf("adreno: %u: THE 3D CORE HAS POWER: not touching its bus interface here\n", step);
+		return false;
+	}
+	get(&gbif, "halt (the first read of the 3D core's block)", GBIF_HALT);
+	get(&gbif, "halt_ack", GBIF_HALT_ACK);
+	get(&gbif, "scache_cntl0", GBIF_SCACHE_CNTL0);
+	put(&gbif, "halt (client)", GBIF_HALT, 1);
+	first = wait_for(&gbif, GBIF_HALT_ACK, 1, 1, 100);
+	get(&gbif, "halt_ack (client halted)", GBIF_HALT_ACK);
+	put(&gbif, "halt (arbiter)", GBIF_HALT, 2);
+	second = wait_for(&gbif, GBIF_HALT_ACK, 2, 2, 100);
+	ack = get(&gbif, "halt_ack (both halted)", GBIF_HALT_ACK);
+	put(&gbif, "halt (released)", GBIF_HALT, 0);
+	get(&gbif, "halt, after the release", GBIF_HALT);
+	get(&gbif, "halt_ack, after the release", GBIF_HALT_ACK);
+	if (!first || !second || (ack & 3) != 3) {
+		printf("adreno: %u: the bus interface does not acknowledge its halt (client %u, arbiter %u, ack %#x)\n", step, first,
+		    second, ack);
+		return false;
+	}
+	get(&gpucc, "gx_gdscr", GPUCC_GX_GDSCR);
+	printf("adreno: %u: THE 3D CORE'S BUS INTERFACE ANSWERS WITH THE 3D CORE OFF: halted and released, acknowledgement %#x\n",
+	    step, ack);
+	return true;
+}
+
 static bool core_stuck;                 /* the 3D core has not finished what it was given, and is not waited for */
 
 static void
@@ -3120,8 +4245,14 @@ gpu_block_stop(void)
 		    core_stuck ? ", the 3D core's side too, and stays so" : " and let go again", rd(gpu.base + RBBM_GBIF_HALT_ACK),
 		    rd(gbif.base + GBIF_HALT_ACK));
 	}
+	if (GEN1 && zap_is_loaded) {
+		/* (given back while the 3D core still has its power and the GMU runs: spec 045 section 3.1 (1) step 2) */
+		printf("adreno: %u: the zap shader: %s\n", step, zap_unload() ? "TrustZone has given it up" :
+		    "TRUSTZONE DOES NOT GIVE IT UP; the next kernel will find it there");
+		zap_is_loaded = false;
+	}
 	if (core_is_on) {
-		put(&gmu, "host2gmu_intr_set", GMU_HOST2GMU_INTR_SET, 1u << 31);
+		put(&gmu, "host2gmu_intr_set", GMU_HOST2GMU_INTR_SET, 1u << (GEN1 ? 24 : 31));      /* (the legacy GMU's release of GPU_SET is bit 24: bit 31 is its DCVS ack) */
 		core_is_on = false;
 	}
 	if (gmu_talks) {
@@ -3134,7 +4265,19 @@ gpu_block_stop(void)
 		gmu_talks = false;
 	}
 	if (gmu_runs) {
+		if (GEN1) {
+			if (gx_booted) {
+				gmu_slumber_legacy();   /* (G8d: the 3D core was asked for: the GMU takes it down) */
+			}
+			gmu_force_off_legacy();         /* (the legacy GMU takes no "slumber" message: spec 044 section 3.6) */
+		}
 		put(&gmu, "cm3_sysreset", GMU_CM3_SYSRESET, 1);
+		if (GEN1 && gx_booted) {
+			/* (the bus interface halted before the core's rail is taken away; the 3D core's side too while it has power) */
+			printf("adreno: %u: the bus interface halt: %s\n", step,
+			    core_bus_halt((rdw(&gpucc, GPUCC_GX_GDSCR) & GDSC_POWER_ON) != 0) ? "acknowledged" : "NOT ACKNOWLEDGED");
+			gx_booted = false;
+		}
 		gmu_runs = false;
 		gx_off();                               /* (a GMU that has slumbered has done it itself) */
 		core_runs = false;                      /* (no register of the 3D core is to be reached from here on) */
@@ -3146,7 +4289,7 @@ gpu_block_stop(void)
 		zap_is_loaded = false;
 	}
 	/* vendor's a6xx_rscc_sleep_sequence: the GMU's votes in RPMh are dropped, by the always-on sequencer */
-	if (rsc_awake && rd(rscc.base + RSCC_SEQ_MEM_0_DRV0) == 0xeaaae5a0) {
+	if (rsc_awake && rd(rscc.base + RSCC_SEQ_MEM_0_DRV0) == RSCC_PROGRAM_0) {
 		put(&gmu, "rscc_control_req", GMU_RSCC_CONTROL_REQ, 1);
 		if (!wait_for(&rscc, RSCC_RSC_STATUS0_DRV0, RSCC_ASLEEP, RSCC_ASLEEP, 100)) {
 			printf("adreno: %u: the GMU's RPMh channel does not go to sleep\n", step);
@@ -3159,7 +4302,7 @@ gpu_block_stop(void)
 		space_faulted(&gmu_space);
 		space_off(&gmu_space, GMU_MATCH);
 		gmu_space_is_on = false;
-		power_off = true;
+		power_off = !GEN1;      /* (spec 044, G7f experiment (b): a legacy GMU's run leaves CX on, as the earlier stops do; the next step 4 takes it down) */
 	}
 	if (second_space_is_on) {
 		space_faulted(&second_space);
@@ -3223,6 +4366,9 @@ hakios_adreno_quiesce(void)
 	if (gmu_runs) {
 		wr(gmu.base + GMU_CM3_SYSRESET, 1);
 		gmu_runs = false;
+	}
+	if (GEN1 && gx_booted && gpu.base != 0 && gbif.base != 0 && (rd(gpucc.base + GPUCC_GX_GDSCR) & GDSC_POWER_ON)) {
+		core_bus_halt(true);    /* (a panic or a return with the 3D core powered: its bus interface halted for good) */
 	}
 	if (core_runs) {
 		/*
@@ -3302,6 +4448,57 @@ hakios_adreno_quiesce(void)
 #define RBBM_INT_CLEAR_CMD      GPU_WORD(0x0037)        /* the bits of rbbm_int_0_status written here are forgotten */
 #define GMU_PWR_COL_KEEPALIVE   GMU_WORD(0x50c3)        /* a6xx_gmu.xml; 1: the GMU keeps the core powered, whatever it makes of it */
 #define GMU_AHB_FENCE_STATUS_CLR GMU_WORD(0x9314)       /* the bits of ahb_fence_status written here are forgotten */
+
+/*
+ * What the legacy GMU is told before its processor is held in reset again (Linux a6xx_gmu_force_off, without its
+ * SPTPRAC, GBIF and 3D-reset parts: the 3D core is not on in G7; spec 044 section 3.6): the keep-alive withdrawn, its
+ * interrupts masked, no vote of its own left outstanding in RPMh, the AHB fence cleared.
+ */
+static void
+gmu_force_off_legacy(void)
+{
+	put(&gmu, "pwr_col_keepalive", GMU_PWR_COL_KEEPALIVE, 0);
+	put(&gmu, "ao_host_interrupt_mask", GMU_AO_HOST_INTERRUPT_MASK, 0xffffffff);
+	put(&gmu, "gmu2host_intr_mask", GMU_GMU2HOST_INTR_MASK, 0xffffffff);
+	for (uint32_t tcs = 0; tcs < 4; tcs++) {
+		if (!wait_for(&rscc, RSCC_TCS0_DRV0_STATUS + 4 * 0xa8 * tcs, 1, 1, 10)) {
+			printf("adreno: %u: RPMh still has a vote of the GMU outstanding (tcs %u)\n", step, tcs);
+		}
+	}
+	put(&gmu, "ahb_fence_status_clr", GMU_AHB_FENCE_STATUS_CLR, 7);
+	put(&gmu, "ao_ahb_fence_ctrl", GMU_AO_AHB_FENCE_CTRL, 0);
+}
+
+/*
+ * Leaving the boot mode and asking the legacy GMU to slumber (spec 045 section 3.1 (1) step 5; Linux a6xx_gmu_notify_slumber
+ * and the vendor's a6xx_gmu_suspend): the GMU then takes the 3D core's rail down itself (rpmh_power_state 0x0f). What is not
+ * waited for: whatever the GMU does not finish in the time, gx_off() and the reset after it take care of.
+ */
+static void
+gmu_slumber_legacy(void)
+{
+	uint32_t info = 0;
+
+	put(&gmu, "host2gmu_intr_set (leave the boot mode)", GMU_HOST2GMU_INTR_SET, 1u << 30);
+	put(&gmu, "boot_slumber_option", GMU_BOOT_SLUMBER_OPTION, 1);
+	put(&gmu, "host2gmu_intr_set (the slumber request)", GMU_HOST2GMU_INTR_SET, 1u << 22);
+	for (int i = 0; i < 100 && !(info & (1u << 30)); i++) {
+		sleep_us(100);
+		info = rdw(&gmu, GMU_GMU2HOST_INTR_INFO);
+	}
+	if (info & (1u << 30)) {
+		put(&gmu, "gmu2host_intr_clr", GMU_GMU2HOST_INTR_CLR, 1u << 30);
+		put(&gmu, "host2gmu_intr_set (the slumber is taken)", GMU_HOST2GMU_INTR_SET, 1u << 30);
+	}
+	printf("adreno: %u: the slumber request: gmu2host_intr_info %#x (%s)\n", step, info,
+	    (info & (1u << 30)) ? "answered" : "NOT ANSWERED within 10 ms");
+	sleep_us(2000);
+	get(&gmu, "rpmh_power_state (expect 0xf after a slumber)", GMU_RPMH_POWER_STATE);
+	get(&gmu, "sptprac_pwr_clk_status", GMU_SPTPRAC_PWR_CLK_STATUS);
+	get(&gmu, "ao_gpu_cx_busy_status", GMU_AO_GPU_CX_BUSY_STATUS);
+	get(&gpucc, "gx_gdscr", GPUCC_GX_GDSCR);
+}
+
 #define GPU_RECOVERIES          64                      /* at most in one run: a program that hangs every submission fills no log with this */
 
 static bool gpu_kept;
@@ -4393,7 +5590,7 @@ hakios_display_scan(uint32_t *frame, uint32_t *line)
 static bool
 start_by_itself(void)
 {
-	static const char *const files[] = { "a660_gmu.bin", "a660_sqe.fw", "a660_zap.mdt", "a660_zap.b02" };
+	const char *const files[] = { FW_GMU, FW_SQE, FW_ZAP_MDT, "a660_zap.b02" };    /* not static: the names are the profile's */
 	/* where the steps read it from: the profile's firmware directory (gpu { } firmware) */
 	const char *directory = gpu_profile ? gpu_profile->firmware_directory : "fw";
 	const char *missing = NULL;
@@ -4449,6 +5646,10 @@ blocks_of_board(void)
 	rscc.phys = board->adreno.rscc;
 	smmu.phys = board->adreno.smmu;
 	pdc.phys = board->adreno.pdc;
+	pdc_seq.phys = board->adreno.pdc_seq;
+	/* the A618's GMU and SMMU blocks are smaller than the A660 family's (spec 043 section 2) */
+	gmu.size = board->adreno.gmu_size ? board->adreno.gmu_size : 0x34000;
+	smmu.size = board->adreno.smmu_size ? board->adreno.smmu_size : 0x20000;
 	tsens.phys = board->adreno.tsens;
 	return true;
 }
@@ -4465,8 +5666,15 @@ hakios_adreno_init(void)
 	uint32_t only = 0, done = 0, failed = 0, keep = 0;
 	bool by_itself = false;
 
-	if (!hakios_board_has(HAKIOS_HAS_GPU_A660)) {
+	if (!hakios_board_has(HAKIOS_HAS_GPU_A660) && !hakios_board_has(HAKIOS_HAS_GPU_A630)) {
 		return;                 /* no Adreno on this board: nothing to say */
+	}
+	if (hakios_board_has(HAKIOS_HAS_GPU_A630)) {    /* legacy GMU: silent unless asked (spec 043) */
+		uint32_t asked = 0;
+		if (!PE_parse_boot_argn("adreno", &asked, sizeof(asked)) &&
+		    !(PE_parse_boot_argn("gpu", &asked, sizeof(asked)) && asked)) {
+			return;
+		}
 	}
 	gpu_profile = adreno_profile_for_board();
 	if (gpu_profile == NULL) {
@@ -4509,6 +5717,11 @@ hakios_adreno_init(void)
 		}
 	}
 	if (!PE_parse_boot_argn("adreno", &last_step, sizeof(last_step))) {
+		if (gpu_profile->legacy_gmu) {
+			printf("adreno: THE GPU IS NOT STARTED: the %s's legacy GMU path is not written yet; adreno=N runs "
+			    "the steps that are\n", gpu_profile->model);
+			return;
+		}
 		if (!(PE_parse_boot_argn("gpu", &only, sizeof(only)) && only) || !start_by_itself()) {
 			return;
 		}
@@ -4520,9 +5733,16 @@ hakios_adreno_init(void)
 		keep = 1;
 	}
 	PE_parse_boot_argn("adreno_skip", &skip_steps, sizeof(skip_steps));
+	PE_parse_boot_argn("adreno_gx", &adreno_gx, sizeof(adreno_gx));
+	PE_parse_boot_argn("adreno_zap", &adreno_zap, sizeof(adreno_zap));
 	if (PE_parse_boot_argn("adreno_only", &only, sizeof(only)) && only > 0 && only <= STEPS) {
 		last_step = only;
 		skip_steps = ~(1u << only);
+	}
+	if (gpu_profile->legacy_gmu && last_step > ADRENO_GEN1_LAST_STEP) {
+		printf("adreno: the %s (legacy GMU) goes up to step %u so far: steps above it are the A660 family's and "
+		    "are not run\n", gpu_profile->model, ADRENO_GEN1_LAST_STEP);
+		last_step = ADRENO_GEN1_LAST_STEP;
 	}
 	PE_parse_boot_argn("adreno_pause", &pause_ms, sizeof(pause_ms));
 	PE_parse_boot_argn("adreno_fine", &fine, sizeof(fine));

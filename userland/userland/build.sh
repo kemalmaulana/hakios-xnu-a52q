@@ -76,7 +76,7 @@
 #                    (../../tools/apfs/check-image.sh; the system image takes a few minutes more)
 set -e
 cd "$(dirname "$(readlink -f "$0")")"
-source ../xnu-env.sh
+source ../../kernel/env.sh
 
 # This script and its helpers are written for GNU userland (sed -i and \t in patterns, stat -c,
 # wc without padding, find -printf...).  On macOS put Homebrew's GNU coreutils/findutils/sed first

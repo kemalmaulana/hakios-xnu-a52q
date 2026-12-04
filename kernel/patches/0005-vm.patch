@@ -22,6 +22,69 @@ diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
  				SHARED_REGION_TRACE_ERROR(
  					("shared_region: %p [%d(%s)] map(%p:'%s'): "
  					"not on process' root volume nor preboot volume\n",
+diff --git a/bsd/vm/vnode_pager.c b/bsd/vm/vnode_pager.c
+--- a/bsd/vm/vnode_pager.c
++++ b/bsd/vm/vnode_pager.c
+@@ -851,3 +851,59 @@ out:
+ 
+ 	return error;
+ }
++
++/*
++ * N6 (hakios): the vnode of a vnode pager, for the thread census (osfmk/vm/bsd_vm.c calls it). Checked reads only
++ * (ml_validate_nofault before each dereference and before each character), no locks, no sleeping, no allocation.
++ * Names are copied at most 40 characters, printable ones only; a name that cannot be read prints as "?".
++ */
++extern void loader_log_line(const char *);
++extern boolean_t ml_validate_nofault(vm_offset_t virtsrc, vm_size_t size);
++
++static void
++hakios_name_copy(const char *s, char *out, size_t max)
++{
++	size_t i;
++
++	for (i = 0; i + 1 < max; i++) {
++		char c;
++
++		if (s == NULL || !ml_validate_nofault((vm_offset_t)(s + i), 1)) {
++			break;
++		}
++		c = s[i];
++		if (c == '\0') {
++			break;
++		}
++		out[i] = (c >= 0x20 && c < 0x7f) ? c : '.';
++	}
++	out[i] = '\0';
++	if (i == 0) {
++		out[0] = '?';
++		out[1] = '\0';
++	}
++}
++
++void
++hakios_vnode_dump(uintptr_t addr)
++{
++	char line[200], name[41], pname[41];
++	struct vnode *vp = (struct vnode *)addr;
++	struct vnode *par;
++
++	if (addr == 0 || !ml_validate_nofault(addr, sizeof(*vp))) {
++		snprintf(line, sizeof(line), "ktop:   O vnode 0x%llx unreadable\n", (unsigned long long)addr);
++		loader_log_line(line);
++		return;
++	}
++	hakios_name_copy(vp->v_name, name, sizeof(name));
++	par = vp->v_parent;
++	if (par != NULL && ml_validate_nofault((vm_offset_t)par, sizeof(*par))) {
++		hakios_name_copy(par->v_name, pname, sizeof(pname));
++	} else {
++		snprintf(pname, sizeof(pname), "?");
++	}
++	snprintf(line, sizeof(line), "ktop:   O vnode 0x%llx name %s parent %s usecount %d iocount %d\n",
++	    (unsigned long long)addr, name, pname, (int)vp->v_usecount, (int)vp->v_iocount);
++	loader_log_line(line);
++}
 diff --git a/osfmk/mach/shared_region.h b/osfmk/mach/shared_region.h
 --- a/osfmk/mach/shared_region.h
 +++ b/osfmk/mach/shared_region.h
@@ -40,6 +103,71 @@ diff --git a/osfmk/mach/shared_region.h b/osfmk/mach/shared_region.h
  #define SHARED_REGION_NESTING_BASE_ARM64        SHARED_REGION_BASE_ARM64
  #define SHARED_REGION_NESTING_SIZE_ARM64        SHARED_REGION_SIZE_ARM64
  #define SHARED_REGION_NESTING_MIN_ARM64         ?
+diff --git a/osfmk/vm/bsd_vm.c b/osfmk/vm/bsd_vm.c
+--- a/osfmk/vm/bsd_vm.c
++++ b/osfmk/vm/bsd_vm.c
+@@ -1470,3 +1470,61 @@ find_vnode_object(
+ 
+ 	return VM_OBJECT_NULL;
+ }
++
++/*
++ * N6 (hakios): one vm_object for the thread census (osfmk/kern/bsd_kern.c). Checked reads only (ml_validate_nofault
++ * before each dereference), no locks, no sleeping, no allocation. The object and its pager are heap addresses and are
++ * printed raw (VM_KERNEL_UNSLIDE gives 0 for them); the pager ops table is in the kernel image and is printed unslid.
++ * The vnode of a vnode pager is printed by hakios_vnode_dump (bsd/vm/vnode_pager.c).
++ */
++extern void loader_log_line(const char *);
++extern boolean_t ml_validate_nofault(vm_offset_t virtsrc, vm_size_t size);
++extern void hakios_vnode_dump(uintptr_t addr);
++
++void
++hakios_vm_object_dump(uintptr_t addr)
++{
++	char line[200];
++	struct vm_object *obj = (struct vm_object *)addr;
++	memory_object_t pager;
++	const struct memory_object_pager_ops *ops;
++
++	if (addr == 0 || !ml_validate_nofault(addr, sizeof(*obj))) {
++		snprintf(line, sizeof(line), "ktop:   O obj 0x%llx unreadable\n", (unsigned long long)addr);
++		loader_log_line(line);
++		return;
++	}
++	snprintf(line, sizeof(line),
++	    "ktop:   O obj 0x%llx paging %u activity %u mapping %u refs %u internal %u alive %u terminating %u\n",
++	    (unsigned long long)addr, (unsigned int)obj->paging_in_progress, (unsigned int)obj->activity_in_progress,
++	    (unsigned int)obj->mapping_in_progress, (unsigned int)os_ref_get_count_raw(&obj->ref_count),
++	    (unsigned int)obj->internal, (unsigned int)obj->alive, (unsigned int)obj->terminating);
++	loader_log_line(line);
++	snprintf(line, sizeof(line),
++	    "ktop:   O obj2 0x%llx pager_ready %u init %u resident %u size 0x%llx shadow 0x%llx copy 0x%llx\n",
++	    (unsigned long long)addr, (unsigned int)obj->pager_ready, (unsigned int)obj->pager_initialized,
++	    (unsigned int)obj->resident_page_count, (unsigned long long)obj->vo_size,
++	    (unsigned long long)(uintptr_t)obj->shadow, (unsigned long long)(uintptr_t)obj->vo_copy);
++	loader_log_line(line);
++
++	pager = obj->pager;
++	if (pager == NULL) {
++		snprintf(line, sizeof(line), "ktop:   O pager none ctl 0x%llx\n",
++		    (unsigned long long)(uintptr_t)obj->pager_control);
++		loader_log_line(line);
++		return;
++	}
++	if (!ml_validate_nofault((vm_offset_t)pager, sizeof(struct memory_object))) {
++		snprintf(line, sizeof(line), "ktop:   O pager 0x%llx unreadable\n", (unsigned long long)(uintptr_t)pager);
++		loader_log_line(line);
++		return;
++	}
++	ops = pager->mo_pager_ops;
++	snprintf(line, sizeof(line), "ktop:   O pager 0x%llx ops 0x%llx ctl 0x%llx kind %s\n",
++	    (unsigned long long)(uintptr_t)pager, (unsigned long long)VM_KERNEL_UNSLIDE((uintptr_t)ops),
++	    (unsigned long long)(uintptr_t)obj->pager_control, ops == &vnode_pager_ops ? "vnode" : "other");
++	loader_log_line(line);
++	if (ops == &vnode_pager_ops && ml_validate_nofault((vm_offset_t)pager, sizeof(struct vnode_pager))) {
++		hakios_vnode_dump((uintptr_t)((vnode_pager_t)pager)->vnode_handle);
++	}
++}
 diff --git a/osfmk/vm/vm_dyld_pager.c b/osfmk/vm/vm_dyld_pager.c
 --- a/osfmk/vm/vm_dyld_pager.c
 +++ b/osfmk/vm/vm_dyld_pager.c
@@ -140,10 +268,126 @@ diff --git a/osfmk/vm/vm_dyld_pager.c b/osfmk/vm/vm_dyld_pager.c
  	case DYLD_CHAINED_PTR_64:
  		fixupPage64(userVA, contents, link_info, segInfo, pageIndex, false);
  		break;
+diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -154,6 +154,8 @@
+ 
+ #include <os/hash.h>
+ 
++extern void hakios_exec_stage(int, uint32_t);   /* bsd/dev/board/drivers.c */
++
+ #if DEVELOPMENT || DEBUG
+ extern int proc_selfcsflags(void);
+ int vm_log_xnu_user_debug = 0;
+@@ -13021,8 +13023,10 @@ vm_map_exec(
+ 		(void *)VM_KERNEL_ADDRPERM(fsroot),
+ 		cpu,
+ 		cpu_subtype));
++	hakios_exec_stage(task_pid(task), 20);
+ 	(void) vm_commpage_enter(new_map, task, is64bit);
+ 
++	hakios_exec_stage(task_pid(task), 21);
+ 	(void) vm_shared_region_enter(new_map, task, is64bit, fsroot, cpu, cpu_subtype, reslide, is_driverkit, rsr_version);
+ 
+ 	SHARED_REGION_TRACE_DEBUG(
+@@ -13072,6 +13076,7 @@ vm_map_exec(
+ 
+ 	new_map->reserved_regions = (num_regions ? TRUE : FALSE);
+ 
++	hakios_exec_stage(task_pid(task), 34);
+ 	return KERN_SUCCESS;
+ }
+ 
 diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
 --- a/osfmk/vm/vm_shared_region.c
 +++ b/osfmk/vm/vm_shared_region.c
-@@ -3331,7 +3331,7 @@ vm_shared_region_slide_page_v3(
+@@ -90,6 +90,8 @@
+ #include <ptrauth.h>
+ #endif /* __has_feature(ptrauth_calls) */
+ 
++extern void hakios_exec_stage(int, uint32_t);   /* bsd/dev/board/drivers.c */
++
+ /* "dyld" uses this to figure out what the kernel supports */
+ int shared_region_version = 3;
+ 
+@@ -235,8 +237,10 @@ vm_shared_region_acquire(vm_shared_region_t shared_region)
+ 	assert(shared_region->sr_ref_count > 0);
+ 	while (shared_region->sr_mapping_in_progress != NULL) {
+ 		/* wait for our turn... */
++		hakios_exec_stage(0, 24);
+ 		vm_shared_region_sleep(&shared_region->sr_mapping_in_progress,
+ 		    THREAD_UNINT);
++		hakios_exec_stage(0, 27);
+ 	}
+ 	assert(shared_region->sr_mapping_in_progress == NULL);
+ 	assert(shared_region->sr_ref_count > 0);
+@@ -311,6 +315,7 @@ vm_shared_region_set(
+ 		(void *)VM_KERNEL_ADDRPERM(new_shared_region)));
+ 
+ 	task_lock(task);
++	hakios_exec_stage(task_pid(task), 32);
+ 	vm_shared_region_lock();
+ 
+ 	old_shared_region = task->shared_region;
+@@ -1067,8 +1072,10 @@ vm_shared_region_start_address(
+ 	 */
+ 	while (shared_region->sr_mapping_in_progress != NULL) {
+ 		/* wait for our turn... */
++		hakios_exec_stage(0, 25);
+ 		vm_shared_region_sleep(&shared_region->sr_mapping_in_progress,
+ 		    THREAD_UNINT);
++		hakios_exec_stage(0, 27);
+ 	}
+ 	assert(shared_region->sr_mapping_in_progress == NULL);
+ 	assert(shared_region->sr_ref_count > 0);
+@@ -2423,6 +2430,7 @@ vm_shared_region_insert_placeholder(vm_map_t map, vm_shared_region_t shared_regi
+ 
+ 	vm_map_offset_t address = shared_region->sr_base_address;
+ 
++	hakios_exec_stage(0, 28);
+ 	kern_return_t kr = vm_map_enter(
+ 		map,
+ 		&address,
+@@ -2435,6 +2443,7 @@ vm_shared_region_insert_placeholder(vm_map_t map, vm_shared_region_t shared_regi
+ 		VM_PROT_NONE,
+ 		VM_PROT_NONE,
+ 		VM_INHERIT_COPY);
++	hakios_exec_stage(0, 29);
+ 
+ 	/**
+ 	 * If placeholder-insertion failed, e.g. due to a statically-linked executable already
+@@ -2443,8 +2452,10 @@ vm_shared_region_insert_placeholder(vm_map_t map, vm_shared_region_t shared_regi
+ 	 * as though it has no shared region.
+ 	 */
+ 	if (kr == KERN_SUCCESS) {
++		hakios_exec_stage(0, 30);
+ 		pmap_set_shared_region(map->pmap, vm_shared_region_vm_map(shared_region)->pmap,
+ 		    address, shared_region->sr_size);
++		hakios_exec_stage(0, 31);
+ 	}
+ 
+ 	return kr;
+@@ -2481,8 +2492,10 @@ vm_shared_region_enter(
+ 		(void *)VM_KERNEL_ADDRPERM(fsroot),
+ 		cpu, cpu_subtype, is_64bit, is_driverkit));
+ 
++	hakios_exec_stage(task_pid(task), 22);
+ 	/* lookup (create if needed) the shared region for this environment */
+ 	shared_region = vm_shared_region_lookup(fsroot, cpu, cpu_subtype, is_64bit, VM_MAP_PAGE_SHIFT(map), reslide, is_driverkit, rsr_version);
++	hakios_exec_stage(task_pid(task), 23);
+ 	if (shared_region == NULL) {
+ 		/* this should not happen ! */
+ 		SHARED_REGION_TRACE_ERROR(
+@@ -2515,6 +2528,7 @@ vm_shared_region_enter(
+ 		(void *)VM_KERNEL_ADDRPERM(fsroot),
+ 		cpu, cpu_subtype, is_64bit, reslide, is_driverkit,
+ 		kr));
++	hakios_exec_stage(task_pid(task), 33);
+ 	return kr;
+ }
+ 
+@@ -3331,7 +3345,7 @@ vm_shared_region_slide_page_v3(
  				discriminator = __builtin_ptrauth_blend_discriminator((void*)(((uintptr_t)uservaddr) + pageOffset), discriminator);
  			}
  
@@ -152,7 +396,7 @@ diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
  #if CONFIG_SPTM
  				pmap_batch_sign_user_ptr(rebaseLocation, (void *)value, key, discriminator, jop_key);
  #else /* CONFIG_SPTM */
-@@ -3345,6 +3345,9 @@ vm_shared_region_slide_page_v3(
+@@ -3345,6 +3359,9 @@ vm_shared_region_slide_page_v3(
  			} else {
  				memcpy(rebaseLocation, &value, sizeof(value));
  			}
@@ -162,7 +406,7 @@ diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
  #endif /* __has_feature(ptrauth_calls) */
  		} else {
  			// The new value for a rebase is the low 51-bits of the threaded value plus the slide.
-@@ -3550,7 +3553,7 @@ vm_shared_region_slide_page_v5(
+@@ -3550,7 +3567,7 @@ vm_shared_region_slide_page_v5(
  				discriminator = __builtin_ptrauth_blend_discriminator((void*)(((uintptr_t)uservaddr) + pageOffset), discriminator);
  			}
  
@@ -171,7 +415,7 @@ diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
  #if CONFIG_SPTM
  				pmap_batch_sign_user_ptr(rebaseLocation, (void *)value, key, discriminator, jop_key);
  #else /* CONFIG_SPTM */
-@@ -3564,6 +3567,9 @@ vm_shared_region_slide_page_v5(
+@@ -3564,6 +3581,9 @@ vm_shared_region_slide_page_v5(
  			} else {
  				memcpy(rebaseLocation, &value, sizeof(value));
  			}
@@ -181,3 +425,165 @@ diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
  #endif /* __has_feature(ptrauth_calls) */
  		} else {
  			// the value already has the correct low bits, so just add in the high8 if it exists
+@@ -3913,7 +3933,9 @@ vm_shared_region_slide(
+ 	 */
+ 	vm_shared_region_lock();
+ 	while (sr->sr_slide_in_progress) {
++		hakios_exec_stage(0, 26);
+ 		vm_shared_region_sleep(&sr->sr_slide_in_progress, THREAD_UNINT);
++		hakios_exec_stage(0, 27);
+ 	}
+ 
+ 	sr->sr_slide_in_progress = current_thread();
+diff --git a/osfmk/vm/vm_user.c b/osfmk/vm/vm_user.c
+--- a/osfmk/vm/vm_user.c
++++ b/osfmk/vm/vm_user.c
+@@ -136,6 +136,10 @@
+ 
+ #include <sys/code_signing.h> /* for is_address_space_debugged */
+ 
++/* v7 (hakios): the vmfail trace, osfmk/kern/bsd_kern.c */
++extern int hakios_vmfail_match(void);
++extern void hakios_vmfail_log(const char *what, uint64_t a, uint64_t b, uint64_t c, int err);
++
+ /*
+  *	mach_vm_allocate allocates "zero fill" memory in the specfied
+  *	map.
+@@ -148,6 +152,7 @@ mach_vm_allocate_external(
+ 	int                     flags)
+ {
+ 	vm_map_kernel_flags_t vmk_flags = VM_MAP_KERNEL_FLAGS_NONE;
++	kern_return_t kr;
+ 
+ 	/* filter out any kernel-only flags */
+ 	if (flags & ~VM_FLAGS_USER_ALLOCATE) {
+@@ -161,7 +166,12 @@ mach_vm_allocate_external(
+ 
+ 	vm_map_kernel_flags_set_vmflags(&vmk_flags, flags);
+ 
+-	return mach_vm_allocate_kernel(map, addr, size, vmk_flags);
++	kr = mach_vm_allocate_kernel(map, addr, size, vmk_flags);
++	if (kr != KERN_SUCCESS && hakios_vmfail_match()) {
++		hakios_vmfail_log("allocate", VM_SANITIZE_UNSAFE_UNWRAP(*addr), VM_SANITIZE_UNSAFE_UNWRAP(size),
++		    (uint64_t)(uint32_t)flags, kr);
++	}
++	return kr;
+ }
+ 
+ /*
+@@ -190,7 +200,13 @@ mach_vm_deallocate_external(
+ 	mach_vm_offset_ut       start_u,
+ 	mach_vm_size_ut         size_u)
+ {
+-	return mach_vm_deallocate_kernel(map, start_u, size_u);
++	kern_return_t kr;
++
++	kr = mach_vm_deallocate_kernel(map, start_u, size_u);
++	if (kr != KERN_SUCCESS && hakios_vmfail_match()) {
++		hakios_vmfail_log("deallocate", VM_SANITIZE_UNSAFE_UNWRAP(start_u), VM_SANITIZE_UNSAFE_UNWRAP(size_u), 0, kr);
++	}
++	return kr;
+ }
+ 
+ /*
+@@ -263,6 +279,8 @@ mach_vm_protect(
+ 	boolean_t               set_maximum,
+ 	vm_prot_ut              new_protection_u)
+ {
++	kern_return_t kr;
++
+ 	if (map == VM_MAP_NULL) {
+ 		return KERN_INVALID_ARGUMENT;
+ 	}
+@@ -271,11 +289,16 @@ mach_vm_protect(
+ 		return KERN_SUCCESS;
+ 	}
+ 
+-	return vm_map_protect(map,
+-	           start_u,
+-	           vm_sanitize_compute_ut_end(start_u, size_u),
+-	           set_maximum,
+-	           new_protection_u);
++	kr = vm_map_protect(map,
++	    start_u,
++	    vm_sanitize_compute_ut_end(start_u, size_u),
++	    set_maximum,
++	    new_protection_u);
++	if (kr != KERN_SUCCESS && hakios_vmfail_match()) {
++		hakios_vmfail_log("protect", VM_SANITIZE_UNSAFE_UNWRAP(start_u), VM_SANITIZE_UNSAFE_UNWRAP(size_u),
++		    (uint64_t)(uint32_t)VM_SANITIZE_UNSAFE_UNWRAP(new_protection_u), kr);
++	}
++	return kr;
+ }
+ 
+ /*
+@@ -840,6 +863,7 @@ mach_vm_map_external(
+ 	vm_inherit_ut           inheritance)
+ {
+ 	vm_map_kernel_flags_t vmk_flags = VM_MAP_KERNEL_FLAGS_NONE;
++	kern_return_t kr;
+ 
+ 	/* filter out any kernel-only flags */
+ 	if (flags & ~VM_FLAGS_USER_MAP) {
+@@ -848,10 +872,15 @@ mach_vm_map_external(
+ 
+ 	vm_map_kernel_flags_set_vmflags(&vmk_flags, flags);
+ 	/* range_id is set by mach_vm_map_kernel */
+-	return mach_vm_map_kernel(target_map, address, initial_size, mask,
+-	           vmk_flags, port, offset, copy,
+-	           cur_protection, max_protection,
+-	           inheritance);
++	kr = mach_vm_map_kernel(target_map, address, initial_size, mask,
++	    vmk_flags, port, offset, copy,
++	    cur_protection, max_protection,
++	    inheritance);
++	if (kr != KERN_SUCCESS && hakios_vmfail_match()) {
++		hakios_vmfail_log("map", VM_SANITIZE_UNSAFE_UNWRAP(*address), VM_SANITIZE_UNSAFE_UNWRAP(initial_size),
++		    (uint64_t)(uint32_t)flags, kr);
++	}
++	return kr;
+ }
+ 
+ /* legacy interface */
+@@ -1030,6 +1059,7 @@ mach_vm_remap_external(
+ 	vm_inherit_ut           inheritance)
+ {
+ 	vm_map_kernel_flags_t vmk_flags = VM_MAP_KERNEL_FLAGS_NONE;
++	kern_return_t kr;
+ 
+ 	/* filter out any kernel-only flags */
+ 	if (flags & ~VM_FLAGS_USER_REMAP) {
+@@ -1043,17 +1073,22 @@ mach_vm_remap_external(
+ 	vmk_flags.vmkf_remap_legacy_mode = true;
+ 
+ 	/* range_id is set by vm_map_remap */
+-	return vm_map_remap(target_map,
+-	           address,
+-	           size,
+-	           mask,
+-	           vmk_flags,
+-	           src_map,
+-	           memory_address,
+-	           copy,
+-	           cur_protection,
+-	           max_protection,
+-	           inheritance);
++	kr = vm_map_remap(target_map,
++	    address,
++	    size,
++	    mask,
++	    vmk_flags,
++	    src_map,
++	    memory_address,
++	    copy,
++	    cur_protection,
++	    max_protection,
++	    inheritance);
++	if (kr != KERN_SUCCESS && hakios_vmfail_match()) {
++		hakios_vmfail_log("remap", VM_SANITIZE_UNSAFE_UNWRAP(*address), VM_SANITIZE_UNSAFE_UNWRAP(size),
++		    (uint64_t)(uint32_t)flags, kr);
++	}
++	return kr;
+ }
+ 
+ /*

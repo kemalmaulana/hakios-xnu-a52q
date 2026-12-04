@@ -79,6 +79,8 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-tweaks.dylib -framework Cor
 # ... and a tweak to check that path with (components/tweaks/tweak_test.c: Settings, hooked through ElleKit)
 $DYN -dynamiclib -install_name /var/jb/usr/lib/TweakInject/hakios-tweaktest.dylib -lobjc -o "$O/hakios-tweaktest.dylib" "$RN/../components/tweaks/tweak_test.c"
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-console.dylib -o "$O/libhakios-console.dylib" "$RN/userland/console_log.c"
+$DYN -dynamiclib -install_name /hakios/lib/libhakios-sample.dylib -o "$O/libhakios-sample.dylib" "$RN/userland/sample_threads.c"
+$DYN -dynamiclib -install_name /hakios/lib/libhakios-bounce.dylib -o "$O/libhakios-bounce.dylib" "$RN/userland/bounce_springboard.c"
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-poster.dylib -framework CoreFoundation -lobjc -o "$O/libhakios-poster.dylib" "$RN/../components/wallpaper/inject_poster.c"
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-wallpaper.dylib -framework Foundation -framework QuartzCore -framework CoreGraphics -lobjc -o "$O/libhakios-wallpaper.dylib" "$RN/../components/wallpaper/inject_wallpaper.m"
 # BlueTool: bluetoothd's "boot" and "init" answered by what the kernel did with the WCN6750's Bluetooth

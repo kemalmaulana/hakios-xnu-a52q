@@ -1,4 +1,8 @@
 /* Part of the loader (included by loader.c, not compiled alone): the kernel on another core: started through the firmware's power interface, watched. */
+/* usb.c, included after this file: the USB controller let go of for the kernel, and its return (spec 038) */
+static int usb_given;
+static void usb_take_back(void);
+
 /* For the record: how much the kernel on the other core has logged so far, and the end of it. */
 static void
 note_kernel_progress(const struct kernel_live *live, uint64_t slide, uint64_t seconds)
@@ -162,9 +166,19 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 			last_battery = READ_SYSREG(CNTVCT_EL0);
 		}
 		if (arrived && live != NULL) {
+			/* the kernel's heartbeat is written by another core: look at memory, not at our copy */
+			flush_dcache((uint64_t)(uintptr_t)&live->heartbeat, (uint64_t)(uintptr_t)&live->heartbeat + 8);
 			if (live->heartbeat != last_beat) {
 				last_beat = live->heartbeat;
 				last_beat_at = READ_SYSREG(CNTVCT_EL0);
+				/*
+				 * While the kernel holds the USB controller no host command can arrive, so a kernel whose
+				 * heartbeat advances counts as host contact for the dead-man switch (it matters on boards whose
+				 * hypervisor has the watchdog; spec 042 section 4).
+				 */
+				if (usb_given) {
+					host_last_cmd = last_beat_at;
+				}
 			} else if (seconds_since(last_beat_at) >= SILENCE_SECONDS) {
 				log_of_hung_kernel(live, slide);
 				status = OTHER_CPU_HUNG;
@@ -212,5 +226,12 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 	flush_dcache((uint64_t)(uintptr_t)&other_cpu_probe_autia, (uint64_t)(uintptr_t)&other_cpu_probe_autia + 8);
 	print("pac: CORE200-PROBEv6 pacib_zero=%x pacib_real=%x pacia_zero=%x (fault lr 1aac2370073e3604)\n",
 	    other_cpu_probe_key0, other_cpu_probe_key1, other_cpu_probe_autia);
+	/*
+	 * A kernel that still holds the controller at the end of the run must not leave fastboot dead (spec 038):
+	 * the controller goes back to UEFI's driver here, whether the kernel returned, hung, or never arrived.
+	 */
+	if (usb_given) {
+		usb_take_back();
+	}
 	return status;
 }

@@ -42,6 +42,8 @@ enum {
 	                                         * and keyboard (board/virtio_net.c, board/virtio_input.c) */
 	HAKIOS_HAS_GPU_A660     = 1u << 14,     /* an Adreno of the A660 family behind a GMU; what differs from one to
 	                                         * the next is the board's gpu { } (board/adreno.c, gpu=1) */
+	HAKIOS_HAS_GPU_A630     = 1u << 23,     /* an Adreno of the a630 family (615, 616, 618, 619) behind a legacy GMU:
+	                                         * raw firmware, HFI v1, SPTPRAC by hand (board/adreno.c, adreno=N; spec 043) */
 	/*
 	 * Drivers of one part, wired the way one phone has it (the pins, the bus, the chip): a board lists
 	 * one only if it has that part wired that way. Asked for on any other board, the driver says so and
@@ -63,6 +65,8 @@ enum {
 	                                         * imu { } says: the phone's orientation (board/imu.c) */
 	HAKIOS_HAS_IMU_BMI160      = 1u << 20,  /* ... or a Bosch BMI160 there instead: the same imu { }, the same driver; a
 	                                         * board lists one of the two */
+	HAKIOS_HAS_HAPTIC_COINDC   = 1u << 22,  /* a DC coin motor on one GPIO, its enable pin as the board's vibrator { en }
+	                                         * says (board/haptic_coindc.c) */
 	HAKIOS_HAS_TOUCH_FT5X06    = 1u << 21,  /* a FocalTech controller of the FT5x06 register family (FT5x06, FT5x46,
 	                                         * FT6x36 ...) on I2C, wired as touch-i2c { } says (board/ft5x06.c) */
 	HAKIOS_HAS_BLUETOOTH_WCN6750 = 1u << 22, /* a WCN6750's Bluetooth on serial engine 7 of the first QUP, BT_EN on pin 85,
@@ -86,6 +90,7 @@ enum {
 
 #define HAKIOS_CPU_GROUPS       4               /* groups of cores with a clock of their own, at most */
 #define HAKIOS_TSENS_MAX        8               /* TSENS controllers of a SoC, at most (SM8845 has seven) */
+#define HAKIOS_TLMM_TILE_RANGES 32              /* runs of pins in one TLMM tile, at most (SM7125/atoll has 25) */
 #define HAKIOS_CAMERA_CLOCKS    8               /* MCLKs, and CSI receivers, of a SoC's camera, at most */
 
 /* the layouts of the cores' frequency hardware (soc: cpufreq { block }; board/cpufreq_hw.h) */
@@ -135,17 +140,21 @@ struct hakios_board {
 		uint32_t gpu, gmu, gpucc, cx_misc, rscc, smmu, pdc;
 		uint32_t qfprom;                /* the fuses, where the speed and gaming bins are */
 		uint32_t tsens;                 /* the TSENS controller with the GPU's two sensors; 0: not read */
+		uint32_t gmu_size, smmu_size;   /* 0: the A660 family's 0x34000, 0x20000 */
+		uint32_t pdc_seq;               /* the legacy GMU's PDC sequencer; 0: none */
 	} adreno;
 
 	/* the GPU (board: gpu { }) */
 	struct {
 		const char *model;              /* "Adreno 642" */
 		const char *firmware;           /* the small image's directory with a660_gmu.bin, a660_sqe.fw, a660_zap.* */
+		const char *sqe_file, *gmu_file, *zap_mdt;      /* firmware file names */
 		const char *alt_model;          /* what the parts with the speed bins alt_bins are sold as; NULL: none */
 		uint32_t alt_bins[2];
 		uint32_t chip_id, gmem_bytes;
 		uint32_t primitive_fifo, hang_cycles, uche_cmdq_config;         /* register values; 0: left alone */
 		uint32_t speed_fuse, gaming_fuse;       /* where in the fuses the speed and gaming bins are */
+		uint32_t zap_memory;                    /* the physical address TrustZone loads the zap shader to (0: the family's default) */
 		uint32_t highest_bank_bit;
 		uint32_t gcc_debug_gpucc;       /* the GPU clock controller's place in GCC's debug multiplexer */
 		uint8_t zap_must_authenticate;  /* stop when TrustZone does not confirm the zap shader */
@@ -165,6 +174,15 @@ struct hakios_board {
 	/* the SoC's own pins (soc: pins { }) */
 	struct {
 		uint32_t tlmm;                  /* where GPIO 0's registers are; GPIO n's are 0x1000 n further */
+		/*
+		 * A TLMM split into tiles (pins { tiles }): pins first..last have their registers at tlmm + offset +
+		 * 0x1000 n (Linux's PINGROUP(n, TILE, ...)). tile_ranges 0: one block, as tlmm says (board/tlmm.h).
+		 */
+		uint32_t tile_ranges;
+		struct {
+			uint16_t first, last;
+			uint32_t offset;
+		} tiles[HAKIOS_TLMM_TILE_RANGES];
 	} pins;
 
 	/* the SMMU that stands between the SoC's devices and memory (soc: smmu { }); the GPU has its own (adreno { }) */
@@ -215,6 +233,22 @@ struct hakios_board {
 		uint32_t smem_lock;             /* the hardware lock that guards its allocations */
 	} ipc;
 
+	/*
+	 * The SoC's cores (soc: platform { cores, core_shift }), as the loader numbers them: core n's MPIDR is
+	 * n << core_shift (the loader's /cpus node lists only the kernel's cores; this is all of them). 0: not said.
+	 */
+	struct {
+		uint32_t cores, core_shift;
+	} cpus;
+
+	/*
+	 * The USB controller's blocks (soc: usb { dwc3, wrapper, hs-phy }; spec 033 section 2): the DWC3 core, the Qualcomm
+	 * wrapper's registers (QSCRATCH, at +0x800 of its page) and the HS PHY. 0: not given. Its clock controller is clocks.gcc.
+	 */
+	struct {
+		uint64_t dwc3, wrapper, hs_phy;
+	} usb;
+
 	/* RPMh (soc: rpmh { }): the command database the firmware left, and this system's sequencer */
 	struct {
 		uint32_t cmd_db, cmd_db_size;
@@ -241,6 +275,11 @@ struct hakios_board {
 		uint8_t interrupt;              /* low when the chip has something to say (only looked at) */
 		uint8_t f0_calibration;         /* what Android's driver found for this motor's resonance (its trim register) */
 	} haptic;
+
+	/* the coin motor's enable pin (board: vibrator { }): a DC motor switched by one GPIO (board/haptic_coindc.c) */
+	struct {
+		uint8_t en;
+	} vibrator;
 
 	/*
 	 * The motion sensor (board: imu { }): an ST LSM6DSO or a Bosch BMI160 (the board's feature says which) on two

@@ -79,6 +79,7 @@ psci_smp_boot_cpu_number(void)
 #define PSCI_SMP_STOP_SECONDS   3       /* ... and the cores that were told to stop */
 
 extern void loader_return(void);
+extern void ml_timer_mask(void);       /* osfmk/arm64/machine_routines.c */
 extern void loader_log_putc(char c);
 extern unsigned long gVirtBase, gPhysBase;
 
@@ -266,9 +267,10 @@ psci_smp_start_cpu(int cpu)
 	os_atomic_or(&psci_smp_started, 1u << cpu, release);
 	{
 		extern void loader_log_line(const char *line);
-		char line[120];
-		snprintf(line, sizeof(line), "hakios: psci CPU_ON cpu %d (MPIDR 0x%x) at 0x%llx, kernel entry 0x%llx\n", cpu,
-		    phys_id, psci_smp_loader_entry ? psci_smp_loader_entry : entry, entry);
+		char line[160];
+		snprintf(line, sizeof(line), "hakios: psci CPU_ON cpu %d (MPIDR 0x%x) at 0x%llx, kernel entry 0x%llx, by 0x%llx 0x%llx\n", cpu,
+		    phys_id, psci_smp_loader_entry ? psci_smp_loader_entry : entry, entry,
+		    (unsigned long long)(uintptr_t)__builtin_return_address(0), (unsigned long long)(uintptr_t)__builtin_return_address(1));
 		loader_log_line(line);
 	}
 	if (psci_smp_loader_entry != 0) {
@@ -329,7 +331,7 @@ psci_smp_cpu_off(void)
 {
 	__builtin_arm_wsr("DAIFSet", DAIFSC_ALL);
 	/* leave nothing behind that would interrupt a core that is no longer there */
-	__builtin_arm_wsr64("CNTV_CTL_EL0", CNTV_CTL_EL0_IMASKED);
+	ml_timer_mask();        /* the timer the kernel used, physical or virtual (machine_routines.c) */
 	gic_v3_irq_cpu_shutdown();
 	os_atomic_store(&psci_smp_cpu_stage[cpu_number()], PSCI_SMP_CPU_OFF, release);
 	__builtin_arm_dsb(DSB_SY);
@@ -478,7 +480,119 @@ psci_smp_stop_here(void)
 	}
 }
 
+/*
+ * psci_survey=1 (spec 016, step 1): what the firmware says of its power interface and of every core, asked with
+ * read-only calls only -- PSCI_VERSION, PSCI_FEATURES, MIGRATE_INFO_TYPE and AFFINITY_INFO; never CPU_ON, CPU_OFF,
+ * CPU_SUSPEND or SYSTEM_*. Each call is said before it is made, its answer after, in words. The cores are the
+ * SoC file's (platform { cores, core_shift }: core n's MPIDR is n << core_shift), passed in by the board driver
+ * (bsd/dev/board/drivers.c), not taken from /cpus, which lists only the kernel's own.
+ */
+#define PSCI_VERSION_ID         0x84000000u
+#define PSCI_FEATURES_ID        0x8400000Au
+#define PSCI_MIGRATE_INFO_TYPE  0x84000006u
+
+extern void loader_log_line(const char *line);
+/* one line into the loader's log (as psci_smp_init() says its own) */
+#define psci_survey_line(...) do {                                     \
+	char psci_survey_buf[200];                                     \
+	snprintf(psci_survey_buf, sizeof(psci_survey_buf), __VA_ARGS__); \
+	loader_log_line(psci_survey_buf);                              \
+} while (0)
+
+static const char *
+psci_survey_status(int64_t r)
+{
+	switch (r) {
+	case -1: return "NOT_SUPPORTED";
+	case -2: return "INVALID_PARAMETERS";
+	case -3: return "DENIED";
+	case -4: return "ALREADY_ON";
+	case -5: return "ON_PENDING";
+	case -6: return "INTERNAL_FAILURE";
+	case -7: return "NOT_PRESENT";
+	case -8: return "DISABLED";
+	case -9: return "INVALID_ADDRESS";
+	default: return r < 0 ? "an error not known" : "supported";
+	}
+}
+
+/* the one read-only call: said before it is made */
+static int64_t
+psci_survey_call(const char *what, uint64_t fid, uint64_t arg)
+{
+	psci_survey_line("psci survey: call %s: function %#llx, argument %#llx (%s)\n", what, fid, arg,
+	    psci_smp_hvc ? "HVC" : "SMC");
+	return psci_call(fid, arg, 0, 0);
+}
+
+void
+psci_smp_survey(uint32_t cores, uint32_t core_shift)
+{
+	static const struct { uint32_t fid; const char *name; } asked[] = {
+		{ 0xC4000003u, "CPU_ON (64-bit)" }, { 0x84000002u, "CPU_OFF" }, { 0xC4000001u, "CPU_SUSPEND (64-bit)" },
+		{ 0x84000009u, "SYSTEM_RESET" }, { 0x84000008u, "SYSTEM_OFF" }, { 0xC4000004u, "AFFINITY_INFO (64-bit)" },
+		{ 0x84000004u, "AFFINITY_INFO (32-bit)" }, { PSCI_MIGRATE_INFO_TYPE, "MIGRATE_INFO_TYPE" },
+		{ PSCI_FEATURES_ID, "PSCI_FEATURES" },
+	};
+	const ml_topology_info_t *topology = ml_get_topology_info();
+	uint64_t mpidr = __builtin_arm_rsr64("MPIDR_EL1");
+	int64_t r;
+
+	psci_smp_init();        /* (SMC or HVC, as the loader says: /chosen/psci-method) */
+	psci_survey_line("psci survey: this core: MPIDR_EL1 %#llx (Aff1 %llu, Aff0 %llu, MT %llu), cpu %d; the kernel has %u "
+	    "processor(s) available, %d registered (max cpu number %d), boot cpu %d; topology: %u cpu(s)\n", mpidr,
+	    (mpidr >> 8) & 0xff, mpidr & 0xff, (mpidr >> 24) & 1, cpu_number(), processor_avail_count,
+	    ml_get_max_cpu_number() + 1, ml_get_max_cpu_number(), psci_smp_boot_cpu(), topology->num_cpus);
+	for (unsigned i = 0; i < topology->num_cpus; i++) {
+		psci_survey_line("psci survey: kernel cpu %u: MPIDR %#x%s\n", topology->cpus[i].cpu_id, topology->cpus[i].phys_id,
+		    topology->cpus[i].l2_access_penalty ? " (a slower core)" : "");
+	}
+
+	r = psci_survey_call("PSCI_VERSION", PSCI_VERSION_ID, 0);
+	psci_survey_line("psci survey: PSCI_VERSION = %#llx: %s\n", r,
+	    r < 0 ? psci_survey_status(r) : "see the major.minor below");
+	if (r >= 0) {
+		psci_survey_line("psci survey: PSCI version %llu.%llu\n", ((uint64_t)r >> 16) & 0x7fff, (uint64_t)r & 0xffff);
+	}
+	for (unsigned i = 0; i < sizeof(asked) / sizeof(asked[0]); i++) {
+		r = psci_survey_call("PSCI_FEATURES", PSCI_FEATURES_ID, asked[i].fid);
+		psci_survey_line("psci survey: PSCI_FEATURES(%s %#x) = %lld: %s%s\n", asked[i].name, asked[i].fid, r,
+		    psci_survey_status(r), (r >= 0 && asked[i].fid == 0xC4000001u) ?
+		    ((r & 2) ? " (OS-initiated mode, " : " (platform-coordinated only, ") : "");
+		if (r >= 0 && asked[i].fid == 0xC4000001u) {
+			psci_survey_line("psci survey: ... CPU_SUSPEND power-state format: %s)\n",
+			    (r & 1) ? "extended StateID" : "original");
+		}
+	}
+	r = psci_survey_call("MIGRATE_INFO_TYPE", PSCI_MIGRATE_INFO_TYPE, 0);
+	psci_survey_line("psci survey: MIGRATE_INFO_TYPE = %lld: %s\n", r,
+	    r == 0 ? "a uniprocessor Trusted OS that can migrate" : r == 1 ? "a uniprocessor Trusted OS that cannot migrate" :
+	    r == 2 ? "no Trusted OS to migrate (or a multiprocessor one)" : psci_survey_status(r));
+	if (cores == 0 || cores > 32) {
+		psci_survey_line("psci survey: the SoC file says no core count: no AFFINITY_INFO\n");
+		return;
+	}
+	for (uint32_t n = 0; n < cores; n++) {
+		uint64_t target = (uint64_t)n << core_shift;
+
+		r = psci_survey_call("AFFINITY_INFO", PSCI_AFFINITY_INFO, target);
+		psci_survey_line("psci survey: core %u (MPIDR %#llx)%s: AFFINITY_INFO = %lld: %s\n", n, target,
+		    (target & 0xffffff) == (mpidr & 0xffffff) ? " (this core, the kernel's)" : "", r,
+		    r == 0 ? "ON" : r == 1 ? "OFF" : r == 2 ? "ON_PENDING" : psci_survey_status(r));
+	}
+	psci_survey_line("psci survey: done (read-only calls only)\n");
+}
+
 #endif /* defined(GENERIC_PSCI_SMP) */
+
+#if !defined(GENERIC_PSCI_SMP)
+/* (a kernel without PSCI support: psci_survey=1 says so and calls nothing) */
+void
+psci_smp_survey(uint32_t cores __unused, uint32_t core_shift __unused)
+{
+	printf("psci survey: this kernel has no PSCI support (GENERIC_PSCI_SMP): not done\n");
+}
+#endif
 
 
 /*
@@ -526,3 +640,52 @@ hakios_bind_slow_core(unsigned n)
 	}
 	return -1;
 }
+
+/*
+ * cpu_clock=1 (bsd/dev/board/bench.c): the calling thread bound to the processor with that cpu number (-1: unbound
+ * again); false when there is no such processor up. And a timed loop of dependent adds with preemption off (the
+ * interrupts stay on), for an estimate of a core's clock: `loops' times ten adds each needing the one before, in
+ * nanoseconds by the generic timer.
+ */
+bool
+hakios_bind_cpu(int cpu)
+{
+	processor_t processor;
+
+	if (cpu < 0) {
+		thread_bind(PROCESSOR_NULL);
+		thread_block(THREAD_CONTINUE_NULL);
+		return true;
+	}
+	processor = cpu < MAX_CPUS ? processor_array[cpu] : PROCESSOR_NULL;
+	if (processor == PROCESSOR_NULL || processor->state < PROCESSOR_IDLE) {
+		return false;
+	}
+	thread_bind(processor);
+	thread_block(THREAD_CONTINUE_NULL);     /* (onto it) */
+	return true;
+}
+
+uint64_t
+hakios_clock_loop(uint64_t loops)
+{
+	uint64_t x = 0, n = loops, t0, t1, ns;
+
+	if (n == 0) {
+		return 0;
+	}
+	disable_preemption();
+	t0 = mach_absolute_time();
+	__asm__ volatile (
+                "1:\n"
+                "  add %0, %0, #1\n  add %0, %0, #1\n  add %0, %0, #1\n  add %0, %0, #1\n  add %0, %0, #1\n"
+                "  add %0, %0, #1\n  add %0, %0, #1\n  add %0, %0, #1\n  add %0, %0, #1\n  add %0, %0, #1\n"
+                "  subs %1, %1, #1\n"
+                "  b.ne 1b\n"
+                : "+r" (x), "+r" (n) : : "cc");
+	t1 = mach_absolute_time();
+	enable_preemption();
+	absolutetime_to_nanoseconds(t1 - t0, &ns);
+	return x == loops * 10 ? ns : 0;        /* (the adds did run: x counts them) */
+}
+

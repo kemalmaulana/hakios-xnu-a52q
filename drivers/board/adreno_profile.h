@@ -2,7 +2,7 @@
  * What differs between the Adrenos this driver starts, as the driver wants it. The values are the
  * board's (gpu { } of arch/arm64/boot/dts/NAME/board.dts, through board/board.h); they come from the phone's device
  * tree (the SoC's -gpu.dtsi), Linux's adreno-gpulist.h and adreno_a6xx_gmu.c. A board has a profile
- * only if it lists the feature "gpu-a660" and has a gpu { } section.
+ * only if it lists the feature "gpu-a660" or "gpu-a630" and has a gpu { } section.
  */
 #ifndef HAKIOS_ADRENO_PROFILE_H
 #define HAKIOS_ADRENO_PROFILE_H
@@ -17,8 +17,11 @@ struct adreno_board_profile {
 	uint32_t chip_id, gmem_bytes, primitive_fifo, hang_cycles;
 	uint32_t uche_cmdq_config;              /* 0: not written */
 	uint32_t speed_fuse, gaming_fuse, highest_bank_bit;
+	uint32_t zap_memory;                    /* the zap shader's physical load address (0: the family's default) */
 	uint32_t gcc_debug_gpucc;
 	bool zap_must_authenticate;             /* stop when TrustZone does not confirm the zap shader */
+	bool legacy_gmu;                        /* gpu-a630: a legacy GMU (raw firmware, HFI v1) */
+	const char *sqe_file, *gmu_file, *zap_mdt;      /* the firmware file names */
 	uint32_t speed_count, default_speed;    /* speeds[0] is "off": the board's speeds follow from 1 */
 	struct adreno_speed speeds[6];
 };
@@ -40,7 +43,8 @@ adreno_profile_for_board(void)
 	const struct hakios_board *board = hakios_board();
 	struct adreno_board_profile *p = &adreno_of_board;
 
-	if (!hakios_board_has(HAKIOS_HAS_GPU_A660) || board->gpu.chip_id == 0 || board->gpu.speed_count == 0 ||
+	if ((!hakios_board_has(HAKIOS_HAS_GPU_A660) && !hakios_board_has(HAKIOS_HAS_GPU_A630)) || board->gpu.chip_id == 0 ||
+	    board->gpu.speed_count == 0 ||
 	    board->gpu.speed_count > 5) {
 		return NULL;
 	}
@@ -57,9 +61,14 @@ adreno_profile_for_board(void)
 	p->uche_cmdq_config = board->gpu.uche_cmdq_config;
 	p->speed_fuse = board->gpu.speed_fuse;
 	p->gaming_fuse = board->gpu.gaming_fuse;
+	p->zap_memory = board->gpu.zap_memory;
 	p->highest_bank_bit = board->gpu.highest_bank_bit;
 	p->gcc_debug_gpucc = board->gpu.gcc_debug_gpucc;
 	p->zap_must_authenticate = board->gpu.zap_must_authenticate != 0;
+	p->legacy_gmu = hakios_board_has(HAKIOS_HAS_GPU_A630);
+	p->sqe_file = board->gpu.sqe_file;
+	p->gmu_file = board->gpu.gmu_file;
+	p->zap_mdt = board->gpu.zap_mdt;
 	p->speed_count = board->gpu.speed_count + 1u;
 	p->default_speed = board->gpu.default_speed;
 	p->speeds[0] = (struct adreno_speed){ 0, 0 };

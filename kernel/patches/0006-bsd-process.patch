@@ -496,7 +496,15 @@ diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -180,6 +180,53 @@
+@@ -110,6 +110,7 @@
+ #if SYSV_SHM
+ #include <sys/shm_internal.h>           /* shmexec() */
+ #endif
++extern void hakios_exec_stage(int, uint32_t);
+ #include <sys/ubc_internal.h>           /* ubc_map() */
+ #include <sys/spawn.h>
+ #include <sys/spawn_internal.h>
+@@ -180,6 +181,53 @@
  
  #if CONFIG_MEMORYSTATUS
  #include <sys/kern_memorystatus.h>
@@ -550,7 +558,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  #endif
  
  #include <IOKit/IOBSD.h>
-@@ -1919,6 +1966,29 @@ SYSCTL_PROC(_vm, OID_AUTO, shared_region_control,
+@@ -1919,6 +1967,29 @@ SYSCTL_PROC(_vm, OID_AUTO, shared_region_control,
   *		activators should not be given the opportunity to attempt
   *		to activate the image.
   */
@@ -580,17 +588,76 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  static int
  exec_mach_imgact(struct image_params *imgp)
  {
-@@ -2076,6 +2146,9 @@ grade:
+@@ -1942,6 +2013,7 @@ exec_mach_imgact(struct image_params *imgp)
+ 	boolean_t               reslide = FALSE;
+ 	char *                  userspace_coredump_name = NULL;
+ 
++	hakios_exec_stage(proc_getpid(p), 4);
+ 	/*
+ 	 * make sure it's a Mach-O 1.0 or Mach-O 2.0 binary; the difference
+ 	 * is a reserved field on the end, so for the most part, we can
+@@ -2044,6 +2116,7 @@ grade:
+ 	}
+ #endif
+ 
++	hakios_exec_stage(proc_getpid(p), 11);
+ 	/* Copy in arguments/environment from the old process */
+ 	error = exec_extract_strings(imgp);
+ 	if (error) {
+@@ -2075,7 +2148,12 @@ grade:
+ 	/*
  	 * Actually load the image file we previously decided to load.
  	 */
++	hakios_exec_stage(proc_getpid(p), 5);
  	lret = load_machfile(imgp, mach_header, thread, &map, &load_result);
 +	if (lret != LOAD_SUCCESS && exec_trace) {
 +		printf("exectrace: %s: load_machfile failed: %d\n", imgp->ip_ndp->ni_cnd.cn_pnbuf, lret);
 +	}
++	hakios_exec_stage(proc_getpid(p), 6);
  	if (lret != LOAD_SUCCESS) {
  		error = load_return_to_errno(lret);
  
-@@ -2984,11 +3057,36 @@ exec_activate_image(struct image_params *imgp)
+@@ -2321,6 +2399,7 @@ grade:
+ 	}
+ #endif /* XNU_TARGET_OS_OSX */
+ 
++	hakios_exec_stage(proc_getpid(p), 7);
+ 	error = vm_map_exec(map, task, load_result.is_64bit_addr,
+ 	    (void *)p->p_fd.fd_rdir, cputype, cpu_subtype, reslide,
+ 	    (imgp->ip_flags & IMGPF_DRIVER) != 0,
+@@ -2348,6 +2427,7 @@ grade:
+ 	fdt_exec(p, vfs_context_ucred(imgp->ip_vfs_context),
+ 	    psa != NULL ? psa->psa_flags : 0, imgp->ip_new_thread, exec);
+ 
++	hakios_exec_stage(proc_getpid(p), 12);
+ 	/*
+ 	 * deal with set[ug]id.
+ 	 */
+@@ -2381,6 +2461,7 @@ grade:
+ 	 * vm_map_switch.
+ 	 */
+ 	old_map = swap_task_map(task, thread, map);
++	hakios_exec_stage(proc_getpid(p), 8);
+ #if MACH_ASSERT
+ 	/*
+ 	 * Reset the pmap's process info to prevent ledger checks
+@@ -2392,6 +2473,7 @@ grade:
+ 	imgp->ip_free_map = old_map;
+ 	old_map = NULL;
+ 
++	hakios_exec_stage(proc_getpid(p), 13);
+ 	lret = activate_exec_state(task, p, thread, &load_result);
+ 	if (lret != KERN_SUCCESS) {
+ 		KERNEL_DEBUG_CONSTANT(BSDDBG_CODE(DBG_BSD_PROC, BSD_PROC_EXITREASON_CREATE) | DBG_FUNC_NONE,
+@@ -2960,6 +3042,7 @@ exec_activate_image(struct image_params *imgp)
+ 	int i;
+ 	int itercount = 0;
+ 	proc_t p = vfs_context_proc(imgp->ip_vfs_context);
++	hakios_exec_stage(proc_getpid(p), 2);
+ 
+ 	/*
+ 	 * For exec, the translock needs to be taken on old proc and not
+@@ -2984,11 +3067,37 @@ exec_activate_image(struct image_params *imgp)
  
  	ndp = kalloc_type(struct nameidata, Z_WAITOK | Z_ZERO | Z_NOFAIL);
  
@@ -620,6 +687,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	    UIO_SYSSPACE, CAST_USER_ADDR_T(excpath), imgp->ip_vfs_context);
  
  again:
++	hakios_exec_stage(proc_getpid(p), 3);
  	error = namei(ndp);
 +	if (error && error != ENOENT && exec_failure_logged()) {
 +		{ char hk_line[200]; snprintf(hk_line, sizeof(hk_line), "hakios: exec lookup of %s: error %d (uid %d)\n", imgp->ip_strings, error, kauth_getuid()); loader_log_line(hk_line); }
@@ -627,7 +695,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	if (error) {
  		if (error == ERESTART) {
  			error = EINTR;
-@@ -3018,6 +3116,9 @@ again:
+@@ -3018,6 +3127,9 @@ again:
  	}
  
  	error = exec_check_permissions(imgp);
@@ -637,7 +705,23 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	if (error) {
  		goto bad;
  	}
-@@ -3517,6 +3618,57 @@ exec_handle_exception_port_actions(const struct image_params *imgp,
+@@ -3122,6 +3234,7 @@ encapsulated_binary:
+ 		}
+ 	}
+ bad:
++	hakios_exec_stage(proc_getpid(p), 9);
+ 	proc_transend(p, 0);
+ 
+ bad_notrans:
+@@ -3133,6 +3246,7 @@ bad_notrans:
+ 	}
+ 	kfree_type(struct nameidata, ndp);
+ 
++	hakios_exec_stage(proc_getpid(p), 10);
+ 	return error;
+ }
+ 
+@@ -3517,6 +3631,57 @@ exec_handle_exception_port_actions(const struct image_params *imgp,
  }
  
  
@@ -695,7 +779,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  /*
   * exec_handle_file_actions
   *
-@@ -3587,7 +3739,7 @@ exec_handle_file_actions(struct image_params *imgp, short psa_flags)
+@@ -3587,7 +3752,7 @@ exec_handle_file_actions(struct image_params *imgp, short psa_flags)
  			AUDIT_SUBCALL_ENTER(OPEN, p, uthread);
  
  			NDINIT(ndp, LOOKUP, OP_OPEN, FOLLOW | AUDITVNPATH1, UIO_SYSSPACE,
@@ -704,7 +788,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  			    imgp->ip_vfs_context);
  
  			error = open1(imgp->ip_vfs_context, ndp,
-@@ -3963,6 +4115,21 @@ spawn_coalitions_release_all(coalition_t coal[COALITION_NUM_TYPES])
+@@ -3963,6 +4128,21 @@ spawn_coalitions_release_all(coalition_t coal[COALITION_NUM_TYPES])
  #endif
  
  #if CONFIG_PERSONAS
@@ -726,7 +810,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  static int
  spawn_validate_persona(struct _posix_spawn_persona_info *px_persona)
  {
-@@ -3970,10 +4137,12 @@ spawn_validate_persona(struct _posix_spawn_persona_info *px_persona)
+@@ -3970,10 +4150,12 @@ spawn_validate_persona(struct _posix_spawn_persona_info *px_persona)
  	struct persona *persona = NULL;
  	kauth_cred_t mycred = kauth_cred_get();
  
@@ -743,7 +827,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	if (px_persona->pspi_flags & POSIX_SPAWN_PERSONA_GROUPS) {
  		if (px_persona->pspi_ngroups > NGROUPS_MAX) {
  			return EINVAL;
-@@ -3981,17 +4150,67 @@ spawn_validate_persona(struct _posix_spawn_persona_info *px_persona)
+@@ -3981,17 +4163,67 @@ spawn_validate_persona(struct _posix_spawn_persona_info *px_persona)
  	}
  
  	persona = persona_lookup(px_persona->pspi_id);
@@ -816,7 +900,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	return error;
  }
  
-@@ -4038,7 +4257,36 @@ spawn_persona_adopt(proc_t p, struct _posix_spawn_persona_info *px_persona)
+@@ -4038,7 +4270,36 @@ spawn_persona_adopt(proc_t p, struct _posix_spawn_persona_info *px_persona)
  	 */
  	persona = persona_lookup(px_persona->pspi_id);
  	if (!persona) {
@@ -854,7 +938,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	}
  
  	return persona_proc_adopt(p, persona,
-@@ -4333,6 +4581,7 @@ int
+@@ -4333,6 +4594,7 @@ int
  posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
  {
  	proc_t p = ap;
@@ -862,7 +946,15 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	user_addr_t pid = uap->pid;
  	int ival[2];            /* dummy retval for setpgid() */
  	char *subsystem_root_path = NULL;
-@@ -4452,6 +4701,28 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
+@@ -4375,6 +4637,7 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
+ 		struct vnode_attr origva;
+ 	} *__spawn_data;
+ 
++	hakios_exec_stage(proc_getpid(ap), 1);
+ 	/*
+ 	 * Allocate a big chunk for locals instead of using stack since these
+ 	 * structures are pretty big.
+@@ -4452,6 +4715,28 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
  			if ((error = copyin(px_args.attrp, &px_sa, px_sa_offset)) != 0) {
  				goto bad;
  			}
@@ -891,7 +983,15 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  
  			imgp->ip_px_sa = &px_sa;
  		}
-@@ -4891,6 +5162,7 @@ do_fork1:
+@@ -4842,6 +5127,7 @@ do_fork1:
+ 	}
+ 
+ 	p = (proc_t)get_bsdthreadtask_info(imgp->ip_new_thread);
++	hakios_exec_stage(proc_getpid(p), 1);
+ 
+ 	if (spawn_no_exec) {
+ 		/*
+@@ -4891,6 +5177,7 @@ do_fork1:
  		struct kaudit_record *save_uu_ar = uthread->uu_ar;
  		uthread->uu_ar = NULL;
  #endif
@@ -899,7 +999,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  		error = exec_handle_file_actions(imgp,
  		    imgp->ip_px_sa != NULL ? px_sa.psa_flags : 0);
  #if CONFIG_AUDIT
-@@ -4912,6 +5184,7 @@ do_fork1:
+@@ -4912,6 +5199,7 @@ do_fork1:
  		struct kaudit_record *save_uu_ar = uthread->uu_ar;
  		uthread->uu_ar = NULL;
  #endif
@@ -907,7 +1007,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  		error = exec_handle_port_actions(imgp, &port_actions);
  #if CONFIG_AUDIT
  		/* Restore the AUE_POSIX_SPAWN audit record. */
-@@ -4953,6 +5226,7 @@ do_fork1:
+@@ -4953,6 +5241,7 @@ do_fork1:
  				goto bad;
  			}
  
@@ -915,7 +1015,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  			error = spawn_posix_cred_adopt(p, imgp->ip_px_pcred_info);
  			if (error != 0) {
  				goto bad;
-@@ -4974,6 +5248,7 @@ do_fork1:
+@@ -4974,6 +5263,7 @@ do_fork1:
  			 * to ensure that the new persona has access to the image/file
  			 * being executed.
  			 */
@@ -923,7 +1023,15 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  			error = spawn_persona_adopt(p, imgp->ip_px_persona);
  			if (error != 0) {
  				goto bad;
-@@ -5052,6 +5327,7 @@ do_fork1:
+@@ -5038,6 +5328,7 @@ do_fork1:
+ 	 *
+ 	 * <rdar://problem/6848672>, <rdar://problem/5959568>.
+ 	 */
++	hakios_exec_stage(proc_getpid(p), 9);
+ 	proc_transend(p, 0);
+ 	proc_transit_set = 0;
+ 
+@@ -5052,6 +5343,7 @@ do_fork1:
  
  #if MAC_SPAWN   /* XXX */
  	if (uap->mac_p != USER_ADDR_NULL) {
@@ -931,7 +1039,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  		error = mac_execve_enter(uap->mac_p, imgp);
  		if (error) {
  			goto bad;
-@@ -5063,6 +5339,7 @@ do_fork1:
+@@ -5063,6 +5355,7 @@ do_fork1:
  	 * Warning: If activation failed after point of no return, it returns error
  	 * as 0 and pretends the call succeeded.
  	 */
@@ -939,7 +1047,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	error = exec_activate_image(imgp);
  #if defined(HAS_APPLE_PAC)
  	const uint8_t disable_user_jop = imgp->ip_flags & IMGPF_NOJOP ? TRUE : FALSE;
-@@ -5219,6 +5496,10 @@ bad_px_sa:
+@@ -5219,6 +5512,10 @@ bad_px_sa:
  	}
  
  bad:
@@ -950,7 +1058,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  
  	if (error == 0) {
  		/* reset delay idle sleep status if set */
-@@ -5282,6 +5563,7 @@ bad:
+@@ -5282,6 +5579,7 @@ bad:
  
  		/* Set task exception ports now that we can check entitlements */
  		if (imgp->ip_px_spa != NULL) {
@@ -958,7 +1066,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  			error = exec_handle_exception_port_actions(imgp, &port_actions);
  		}
  
-@@ -5325,8 +5607,11 @@ bad:
+@@ -5325,8 +5623,11 @@ bad:
  				memlimit_options &= ~MEMLIMIT_INACTIVE_FATAL;
  				memlimit_active = -1;
  			}
@@ -970,7 +1078,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  		}
  
  		/* Has jetsam relaunch behavior? */
-@@ -5358,6 +5643,7 @@ bad:
+@@ -5358,6 +5659,7 @@ bad:
  			task_set_thread_limit(new_task, (uint16_t)px_sa.psa_thread_limit);
  		}
  		if (error == 0 && imgp->ip_px_sa != NULL && px_sa.psa_conclave_mem_limit > 0) {
@@ -978,7 +1086,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  			error = task_set_conclave_mem_limit_internal(new_task, px_sa.psa_conclave_mem_limit);
  		}
  
-@@ -5411,6 +5697,7 @@ bad:
+@@ -5411,6 +5713,7 @@ bad:
  		 * exec_activate_image because task_bank_init checks entitlements that
  		 * aren't loaded until subsequent calls (including exec_resettextvp).
  		 */
@@ -986,7 +1094,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  		error = proc_transstart(p, 0, 0);
  
  		if (error == 0) {
-@@ -5473,6 +5760,7 @@ bad:
+@@ -5473,6 +5776,7 @@ bad:
  	if (error == 0 && imgp->ip_px_sa != NULL) {
  		struct _posix_spawnattr *psa = (struct _posix_spawnattr *) imgp->ip_px_sa;
  
@@ -994,7 +1102,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  		error = exec_handle_spawnattr_policy(p, imgp->ip_new_thread, psa->psa_apptype, psa->psa_qos_clamp,
  		    psa->psa_darwin_role, &port_actions);
  	}
-@@ -5537,6 +5825,7 @@ bad:
+@@ -5537,6 +5841,7 @@ bad:
  	 * fire.
  	 */
  	if (error == 0) {
@@ -1002,7 +1110,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  		error = process_signature(p, imgp);
  
  		/*
-@@ -5765,6 +6054,9 @@ bad:
+@@ -5765,6 +6070,9 @@ bad:
  #endif
  
  	assert(spawn_no_exec || exec_failure_reason == NULL);
@@ -1012,7 +1120,22 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	return error;
  }
  
-@@ -6724,16 +7016,145 @@ bad:
+@@ -6115,12 +6423,14 @@ __mac_execve(proc_t p, struct __mac_execve_args *uap, int32_t *retval __unused)
+ #endif /* HAS_MTE_EMULATION_SHIMS */
+ 
+ 	p = (proc_t)get_bsdthreadtask_info(imgp->ip_new_thread);
++	hakios_exec_stage(proc_getpid(p), 1);
+ 
+ 	context.vc_thread = imgp->ip_new_thread;
+ 	context.vc_ucred = kauth_cred_proc_ref(p);      /* XXX must NOT be kauth_cred_get() */
+ 
+ 	imgp->ip_subsystem_root_path = p->p_subsystem_root_path;
+ 
++	hakios_exec_stage(proc_getpid(p), 9);
+ 	proc_transend(p, 0);
+ 	proc_signalend(p, 0);
+ 
+@@ -6724,16 +7034,145 @@ bad:
   * Note:	The argument and environment vectors are user space pointers
   *		to arrays of user space pointers.
   */
@@ -1158,7 +1281,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	/*
  	 * Adjust space reserved for the path name by however much padding it
  	 * needs. Doing this here since we didn't know if this would be a 32-
-@@ -6897,6 +7318,114 @@ exec_extract_strings(struct image_params *imgp)
+@@ -6897,6 +7336,114 @@ exec_extract_strings(struct image_params *imgp)
  		imgp->ip_envc++;
  	}
  
@@ -1273,7 +1396,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	/* Save space for envv[] NULL terminator */
  	if (imgp->ip_argspace < new_ptr_size) {
  		error = E2BIG;
-@@ -7789,11 +8318,33 @@ handle_mac_transition:
+@@ -7789,11 +8336,33 @@ handle_mac_transition:
  	 * Also, ensure we always see a modified identity version (rdar://129775819).
  	 */
  	int previous_pid_version = proc_get_ro(p)->p_idversion;
@@ -1312,7 +1435,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	task_set_uniqueid(proc_task(p));
  
  	/*
-@@ -8767,6 +9318,11 @@ process_signature(proc_t p, struct image_params *imgp)
+@@ -8767,6 +9336,11 @@ process_signature(proc_t p, struct image_params *imgp)
  	}
  
  done:
@@ -1399,6 +1522,54 @@ diff --git a/bsd/kern/kern_memorystatus_internal.h b/bsd/kern/kern_memorystatus_
  
  /*
   * Take a (redacted) zprint snapshot along with the jetsam snapshot.
+diff --git a/bsd/kern/kern_mman.c b/bsd/kern/kern_mman.c
+--- a/bsd/kern/kern_mman.c
++++ b/bsd/kern/kern_mman.c
+@@ -136,6 +136,10 @@
+ #endif
+ #include <os/overflow.h>
+ 
++/* v7 (hakios): the vmfail trace, osfmk/kern/bsd_kern.c */
++extern int hakios_vmfail_match(void);
++extern void hakios_vmfail_log(const char *what, uint64_t a, uint64_t b, uint64_t c, int err);
++
+ /*
+  * this function implements the same logic as dyld's "dyld_fall_2020_os_versions"
+  * from dyld_priv.h. Basically, we attempt to draw the line of: "was this code
+@@ -954,6 +958,10 @@ bad:
+ 	KERNEL_DEBUG_CONSTANT((BSDDBG_CODE(DBG_BSD_SC_EXTENDED_INFO2, SYS_mmap) | DBG_FUNC_NONE), (uint32_t)(*retval >> 32), (uint32_t)(user_size >> 32),
+ 	    (uint32_t)(file_pos >> 32), (uint32_t)file_pos, 0);
+ #endif /* XNU_TARGET_OS_OSX */
++	if (error != 0 && hakios_vmfail_match()) {
++		hakios_vmfail_log("mmap", (uint64_t)VM_SANITIZE_UNSAFE_UNWRAP(uap->addr), (uint64_t)user_size,
++		    (uint64_t)(uint32_t)flags, error);
++	}
+ 	return error;
+ }
+ 
+@@ -1114,7 +1122,11 @@ munmap(__unused proc_t p, struct munmap_args *uap, __unused int32_t *retval)
+ 		    KERN_INVALID_ARGUMENT);
+ 		return EINVAL;
+ 	}
+-	if (mach_vm_deallocate_kernel(user_map, user_addr, user_size)) {
++	result = mach_vm_deallocate_kernel(user_map, user_addr, user_size);
++	if (result != KERN_SUCCESS) {
++		if (hakios_vmfail_match()) {
++			hakios_vmfail_log("munmap", user_addr, user_size, 0, result);
++		}
+ 		return EINVAL;
+ 	}
+ 	return 0;
+@@ -1464,6 +1476,9 @@ madvise(__unused proc_t p, struct madvise_args *uap, __unused int32_t *retval)
+ #endif /* __arm64__ */
+ 
+ 	result = mach_vm_behavior_set(user_map, start, size, new_behavior);
++	if (result != KERN_SUCCESS && hakios_vmfail_match()) {
++		hakios_vmfail_log("madvise", start, size, (uint64_t)(uint32_t)new_behavior, result);
++	}
+ 	switch (result) {
+ 	case KERN_SUCCESS:
+ 		return 0;
 diff --git a/bsd/kern/kern_newsysctl.c b/bsd/kern/kern_newsysctl.c
 --- a/bsd/kern/kern_newsysctl.c
 +++ b/bsd/kern/kern_newsysctl.c

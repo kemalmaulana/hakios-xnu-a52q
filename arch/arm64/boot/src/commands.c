@@ -9,7 +9,8 @@ fb_command(char *cmd)
 	{
 		if (busy && (starts_with(cmd, "oem ramdisk") || starts_with(cmd, "download:") || starts_with(cmd, "oem run") ||
 		    starts_with(cmd, "oem selftest") || starts_with(cmd, "oem hang") || starts_with(cmd, "oem recording") ||
-		    starts_with(cmd, "oem sound") || starts_with(cmd, "oem clearscreen") || starts_with(cmd, "oem memmap"))) {
+		    starts_with(cmd, "oem sound") || starts_with(cmd, "oem clearscreen") || starts_with(cmd, "oem memmap") ||
+		    starts_with(cmd, "oem usbcycle"))) {
 			fb_reply("FAIL", "a kernel is running (oem stop ends it)");
 		} else if (starts_with(cmd, "oem stop")) {
 			/* the kernel looks at this once a second and comes back as it does when its time is up */
@@ -89,6 +90,8 @@ fb_command(char *cmd)
 			staged_data = (const char *)block_buffer;
 			staged_len = len;
 			fb_reply("OKAY", "");
+		} else if (starts_with(cmd, "oem install") && !busy) {
+			install_command(cmd);
 		} else if (starts_with(cmd, "oem dsu") && !busy) {
 			dsu_command(cmd);
 		} else if (starts_with(cmd, "oem ramdisk crc") && !busy) {
@@ -205,20 +208,39 @@ fb_command(char *cmd)
 				got += (uint64_t)r;
 				host_last_cmd = READ_SYSREG(CNTVCT_EL0);        /* (a host sending is a host there: the watchdog is petted) */
 			}
-			if (!to_ramdisk && (got != total || patch_data != NULL)) {
-				/* the payload's area holds no payload now -- part of one, or the patch's bytes: "oem run" says so */
+			if (install_mode != INSTALL_NONE) {
+				if (got != total) {
+					install_mode = INSTALL_NONE;
+					install_target = NULL;
+					fb_reply("FAIL", "install: short download");
+					return;
+				}
+				if (install_write(dest, total)) {
+					fb_reply("OKAY", "");
+				}
+				if (install_mode == INSTALL_META) {
+					install_mode = INSTALL_NONE;
+					install_target = NULL;
+				}
+				return;
+			}
+			if (!to_ramdisk && got != total) {
+				/* the payload's area holds no payload now -- part of one: "oem run" says so */
 				((struct payload_header *)PAYLOAD_BASE)->magic = 0;
 			}
 			if (got == total && patch_data != NULL) {
 				efi_block_io *data = patch_data;
 
 				if (!dsu_write(data, dsu_patch_offset, dest, total)) {
+					/* (cleared only after the write: the patch's own first bytes are what sits there, and they must reach the storage) */
+					((struct payload_header *)PAYLOAD_BASE)->magic = 0;
 					fb_reply("FAIL", "patch not written (oem log)");
 					return;
 				}
 				if (resident_rd_size >= dsu_patch_offset + total) {
 					memcpy((uint8_t *)(win_base + RESIDENT_RD_OFFSET + dsu_patch_offset), dest, total);
 				}
+				((struct payload_header *)PAYLOAD_BASE)->magic = 0;
 				fb_reply("OKAY", "");
 				return;
 			}
@@ -246,6 +268,10 @@ fb_command(char *cmd)
 			} else {
 				fb_reply("FAIL", "upload cut short");
 			}
+		} else if (starts_with(cmd, "oem usbcycle")) {
+			/* the reply goes first, then the controller is stopped and started again (spec 037) */
+			fb_reply("OKAY", "");
+			usb_cycle();
 		} else if (starts_with(cmd, "oem screenshot")) {
 			/* stage the raw framebuffer; "getvar screen" gives its geometry */
 			if (SCREEN.base == 0) {
@@ -379,6 +405,36 @@ usb_poll_command(void)
 
 	if (USB == NULL) {
 		return;         /* this run was not started over USB */
+	}
+	/*
+	 * The kernel's claim of the controller (spec 038, 3a): it writes usb_claim and this loader answers in usb_ack. While
+	 * the kernel holds the controller nothing here touches USB. Without a claim, the commands are served as before.
+	 */
+	if (running_live != NULL) {
+		struct kernel_live *k = (struct kernel_live *)(uintptr_t)running_live;
+
+		flush_dcache((uint64_t)(uintptr_t)&k->magic5, (uint64_t)(uintptr_t)&k->usb_ack + 8);
+		if (*(volatile uint64_t *)&k->magic5 == KERNEL_LIVE_MAGIC5) {
+			if (!usb_given && *(volatile uint64_t *)&k->usb_claim == 1) {
+				/* the transfers in flight are dropped: from now on the kernel's own code drives the controller */
+				USB->abort_xfer(USB_EP_OUT);
+				USB->abort_xfer(USB_EP_IN);
+				usb_rx_queued = 0;
+				usb_given = 1;
+				print("usb: let go of the controller for the kernel\n");
+				*(volatile uint64_t *)&k->usb_ack = 1;
+				clean_dcache((uint64_t)(uintptr_t)&k->usb_ack, (uint64_t)(uintptr_t)&k->usb_ack + 8);
+				return;
+			}
+			if (usb_given) {
+				if (*(volatile uint64_t *)&k->usb_claim == 0) {
+					usb_take_back();
+					*(volatile uint64_t *)&k->usb_ack = 0;
+					clean_dcache((uint64_t)(uintptr_t)&k->usb_ack, (uint64_t)(uintptr_t)&k->usb_ack + 8);
+				}
+				return;
+			}
+		}
 	}
 	if (!usb_rx_queued && usb_connected && !EFI_ERROR(USB->send(USB_EP_OUT, 511, usb_rx_buf))) {
 		usb_rx_queued = 1;
